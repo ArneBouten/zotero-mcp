@@ -5,20 +5,21 @@ description: Read and write a Zotero library from the shell with the `zotero-cli
 
 # Zotero from the shell
 
-`zotero-cli` reaches a Zotero library directly. Prefer it over the Zotero MCP
-server when you have shell access: the MCP server's tool schemas cost ~14k
-tokens of context on every request whether or not you use them, while this
-costs only what you actually run.
+When you have shell access, prefer `zotero-cli` for direct library access.
 
-Check it is set up before the first real call:
+Before using the library, check settings and read access.
 
 ```bash
-zotero-cli config          # prints the resolved Zotero settings
+zotero-cli config
+zotero-cli --json get recent --limit 1
 ```
 
-If that fails, Zotero is not reachable. Local mode needs the Zotero desktop
-app running with its local API enabled; web mode needs `ZOTERO_API_KEY` and
-`ZOTERO_LIBRARY_ID`. Say so rather than guessing at library contents.
+`config` displays settings. `ok: true` from `get recent` confirms read access
+even when the library is empty. On failure, report `error.message`. Check
+`ZOTERO_DB_PATH` for a custom SQLite location, the running app and enabled
+API for local API reads, or `ZOTERO_API_KEY` and `ZOTERO_LIBRARY_ID` for web
+reads. SQLite reads can work with Zotero closed. Local API writes require
+running Zotero, an enabled local API, and write authorization.
 
 ## Always pass --json when you will read the output
 
@@ -179,7 +180,8 @@ To annotate, plan everything, check it, then write it in one run:
 
 1. `zotero-cli --json layout ATTACHMENT_KEY` lists figure, table and
    equation boxes with their captions and a paste-ready `rect_arg`;
-   `--panels` adds a box per panel letter (A, B, C ...) when the text has them.
+   `--panels` adds a box per panel letter (A, B, C ...) when the text has them;
+   check `low` ones by eye (an L-shaped panel or ink cut at a neighbour).
 2. Write one JSON object per line: `{"page": 4, "text": "exact words",
    "comment": "...", "color": "yellow"}` for a highlight (add
    `"underline": true` to underline instead), or
@@ -188,8 +190,10 @@ To annotate, plan everything, check it, then write it in one run:
    centered on a point (its text is the comment). Copy
    highlight text exactly from `read`; it is searched for on that page and
    two pages either side. A miss lists the nearest `candidates`.
-   `"rect": "auto"` with `"near": "x,y,w,h"` fits the nearest panel or figure
-   (a fallback to your hint is printed).
+   `"rect": "auto"` with `"near": "x,y,w,h"` tightens the hint to the panel or
+   figure under it, moving no edge more than 0.03 and never into another
+   entry's box; a snap that would go further keeps your hint (printed as
+   `kept hint, snap too large`).
 3. `zotero-cli annotations batch --attachment-key ATTACHMENT_KEY --file plan.jsonl --dry-run`
    shows the words each highlight would cover. Fix every miss. `--render DIR`
    also draws the plan as it would be stored; look at the PNGs.
@@ -201,19 +205,21 @@ first 40 characters of comment). Check what is stored with `annotations preview
 --attachment-key K --out DIR` (PNGs of the real boxes) and `annotations list
 --positions` (stored `rect`s). Fix an area box in place, same key:
 `annotations update KEY --rect x,y,w,h` (or `--page N`).
+Zotero draws an area box's sidebar thumbnail only when something asks for it
+(the reader, or `annotations list`). If thumbnails stay missing and the CLI
+warns that Zotero failed to render one, restart Zotero; the boxes themselves
+are stored correctly.
 
 Colors take Zotero's names: yellow, red, green, blue, purple, magenta,
-orange, gray. Three or four colors with fixed meanings read better than
-eight; say what they mean in a note on the item.
+orange, gray.
 
 Writes in local mode need a one-time `zotero-mcp authorize-local` (Zotero 10
 or newer) or web API credentials. A write refused for that reason says so.
 
 ## When something looks wrong
 
-- Empty search results: check `zotero-cli config` and, for semantic mode,
-  `zotero-cli db status`. Do not report "you have no papers on X" until you
-  know the library is actually reachable and indexed.
+- Empty search results: confirm read access as above. For semantic mode,
+  check the index with `zotero-cli db status`.
 - `ok: false`: read `error.message`. It names the cause.
 - A partial-results note on a search means the scan was cut short, not that
   nothing else matched. Narrow the query and re-run.
