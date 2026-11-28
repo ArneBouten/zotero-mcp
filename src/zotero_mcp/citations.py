@@ -147,7 +147,8 @@ def _first_author(work: dict) -> str:
     for a in work.get("authorships") or []:
         name = ((a.get("author") or {}).get("display_name") or "").strip()
         if name:
-            return name.split()[-1]
+            from zotero_mcp.person_names import split_person_name
+            return split_person_name(name)[1]
     return ""
 
 

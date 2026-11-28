@@ -2719,12 +2719,14 @@ def add_by_url(
 
 
 def _creator_from_display_name(name: str) -> dict:
-    """An author from a name given as one string ("First Middle Last"): the
-    last word is the surname, and a one-word name stays a single field."""
-    parts = name.rsplit(" ", 1)
-    if len(parts) == 2:
-        return {"creatorType": "author", "firstName": parts[0], "lastName": parts[1]}
-    return {"creatorType": "author", "name": name}
+    """An author from a name given as one string: "First Middle Last", "Last, First" or
+    Vancouver "Last FM" (see person_names). A one-word name stays a single field."""
+    from zotero_mcp.person_names import split_person_name
+
+    given, family = split_person_name(name)
+    if given and family:
+        return {"creatorType": "author", "firstName": given, "lastName": family}
+    return {"creatorType": "author", "name": family or name.strip()}
 
 
 def _parse_arxiv_atom(text: str, arxiv_id: str):

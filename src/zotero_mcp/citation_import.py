@@ -186,7 +186,8 @@ def _parse_bibtex_author_list(raw: str) -> list[dict[str, str]]:
                 "lastName": last,
             })
         elif " " in name and not _looks_corporate(name):
-            first, last = name.rsplit(" ", 1)
+            from zotero_mcp.person_names import split_person_name
+            first, last = split_person_name(name)
             creators.append({
                 "creatorType": "author",
                 "firstName": first.strip(),

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.4+arne.75] - 2026-11-28
+
+### Fixed
+
+- **Names given as "Family, Given" keep the right surname.** OpenAlex shows many repository records' authors as "Remy, Juan P", and every place that built a creator from one string took the last word as the surname, so Juan P. Remy became "P, R., Juan". One helper (`person_names.split_person_name`) now handles "Given Family", "Family, Given", suffixes ("Newman, James C., Jr." keeps "Jr." with the given name, as Zotero does), Vancouver order ("Rehman S", "Janse van Vuuren J") and CJK order. The arXiv, Open Library, Google Books and BibTeX imports, the metadata audit's OpenAlex and Semantic Scholar records, and the citation lookup's first author all use it. Where OpenAlex's display name packs extra commas ("Emmanuel, Chukwuebuka, Ogboji") and its raw name has one ("Ogboji, Chukwuebuka Emmanuel"), the audit reads the raw name.
+- **The metadata audit finds names that were already stored split at the wrong place** and proposes the repair (no registry needed: the stored pair is the original string cut in the wrong place). Names it can't repair without the source, such as several people packed into one creator or "Kolar Ross R.", are flagged instead.
+
 ## [0.17.4+arne.74] - 2026-11-27
 
 ### Changed

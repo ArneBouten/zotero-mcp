@@ -38,6 +38,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 from zotero_mcp import fulltext_fetch as ff
+from zotero_mcp.person_names import looks_misparsed, repair_misparsed, split_person_name
 
 TAG_REVIEW = "metadata/review"
 TAG_ACCEPT = "metadata/accept"
@@ -263,9 +264,11 @@ def _openalex_record(work: dict, by: str) -> Record:
     authors = []
     for au in work.get("authorships") or []:
         name = ((au.get("author") or {}).get("display_name") or "").strip()
+        raw = (au.get("raw_author_name") or "").strip()
+        if name.count(",") >= 2 and raw.count(",") == 1:
+            name = raw    # "Emmanuel, Chukwuebuka, Ogboji" vs raw "Ogboji, Chukwuebuka Emmanuel"
         if name:
-            family = name.split()[-1]
-            authors.append((family, name[: -len(family)].strip()))
+            authors.append(_split_name(name))
     return Record(
         source="OpenAlex", by=by,
         title=_strip_tags(work.get("title") or "").rstrip("."), authors=authors,
@@ -352,8 +355,9 @@ def openalex_by_title(item: ff.ItemInfo, http: ff.Http, settings: ff.Settings) -
 
 
 def _split_name(name: str) -> tuple[str, str]:
-    parts = (name or "").split()
-    return (parts[-1], " ".join(parts[:-1])) if parts else ("", "")
+    """``(family, given)`` from one string, in any of the orders person_names handles."""
+    given, family = split_person_name(name)
+    return (family, given)
 
 
 _S2_KINDS = {"Dataset": "dataset", "Book": "book", "BookSection": "book-chapter", "JournalArticle": "article",
@@ -893,6 +897,7 @@ def _audit_item(raw: dict, data: dict, info: ff.ItemInfo, audit: ItemAudit, http
                 pdf_cache.append(None)
         return pdf_cache[0]
 
+    _misparsed_names(audit, data)    # needs no registry, so it runs whatever is found below
     ref: Record | None = None
     if info.doi:
         ref = (crossref(info.doi, http, settings) or datacite(info.doi, http, settings)
@@ -1384,10 +1389,40 @@ def _last_names(names: list[str]) -> list[str]:
     return [(ff._fold(n).split() or [""])[-1] for n in names]
 
 
+def _misparsed_names(audit: ItemAudit, data: dict) -> None:
+    """Propose the right split for names stored from a last-word split of "Family, Given" (the surname
+    "P" with "Remy, Juan" as the given name). Needs no registry: the stored pair is the original string
+    cut in the wrong place."""
+    mine = [c for c in data.get("creators") or [] if c.get("creatorType", "author") == "author"]
+    if not any(looks_misparsed(c.get("firstName", ""), c.get("lastName", "")) for c in mine if "lastName" in c):
+        return
+    if any(c.field == "creators" for c in audit.changes):
+        return
+    fixed, notes, unsure = [], [], []
+    for c in mine:
+        family, given = c.get("lastName") or c.get("name") or "", c.get("firstName", "")
+        if "lastName" in c and looks_misparsed(given, family):
+            repaired = repair_misparsed(given, family)
+            if repaired is None:
+                unsure.append(f"{given} {family}".strip())
+            else:
+                g2, f2 = repaired
+                notes.append(f"{family}, {given} → {f2}, {g2}")
+                family, given = f2, g2
+        fixed.append(f"{family}, {given}".strip(", "))
+    if unsure:
+        audit.flags.append("Authors: these names were split at the wrong place and can't be repaired "
+                           "without the source: " + "; ".join(unsure))
+        return
+    old = "; ".join(f"{c.get('lastName') or c.get('name')}, {c.get('firstName', '')}".strip(", ") for c in mine)
+    audit.changes.append(Change("creators", old, "; ".join(fixed), "propose", ["name split"],
+                                "the name was cut at the wrong place: " + "; ".join(notes)))
+
+
 def _compare_authors(audit: ItemAudit, data: dict, ref: Record,
                      pdf_reading: Callable[[], dict | None] | None = None) -> None:
     mine = [c for c in data.get("creators") or [] if c.get("creatorType", "author") == "author"]
-    if not mine or not ref.authors or ref.source == "OpenAlex":
+    if not mine or not ref.authors or ref.source == "OpenAlex" or any(c.field == "creators" for c in audit.changes):
         return
     my_family = [_family_key(c.get("lastName") or c.get("name") or "") for c in mine]
     their_family = [_family_key(f) for f, _g in ref.authors]
