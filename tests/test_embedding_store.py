@@ -340,3 +340,15 @@ def test_create_chroma_client_attaches_the_store_only_when_turned_on(tmp_path, m
     store = create_chroma_client(str(cfg)).embedding_function._shared_store
     assert store is not None
     assert store.dir == tmp_path / "shared" / "embeddings" / "gemini-gemini-embedding-001"
+
+
+def test_own_file_moves_to_a_new_part_beyond_its_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(es, "OWN_FILE_BYTES", 10)
+    first = tmp_path / "PC-2026-11.vec"
+    assert es.own_part(tmp_path, "PC-2026-11", ".vec", 10) == first
+    first.write_bytes(b"x" * 10)
+    second = es.own_part(tmp_path, "PC-2026-11", ".vec", 10)
+    assert second.name == "PC-2026-11-02.vec"
+    second.write_bytes(b"x" * 3)
+    assert es.own_part(tmp_path, "PC-2026-11", ".vec", 10) == second
+    assert es.file_owner("DESKTOP-A-2026-11-02.vec") == "DESKTOP-A"

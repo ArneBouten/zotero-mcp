@@ -3,7 +3,7 @@
 The same idea as :mod:`zotero_mcp.embedding_store`, for text: instead of one small
 file per answer (thousands of files, which a synced folder like OneDrive handles
 slowly), each computer appends its answers to its own file per month,
-``<COMPUTER>-<YYYY-MM>.jsonl``, and existing answers are packed into
+``<COMPUTER>-<YYYY-MM>.jsonl`` (in parts of about 32 MB), and existing answers are packed into
 ``<COMPUTER>-pack-<NNNN>.jsonl``. One line per answer: ``{"k": key, "v": text}``.
 A line the sync has only half delivered is ignored until the rest arrives.
 
@@ -23,7 +23,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
-from zotero_mcp.embedding_store import _config_dir, _slug, computer_name, locked
+from zotero_mcp.embedding_store import _config_dir, _slug, computer_name, locked, own_part
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +132,7 @@ class AnswerStore:
     # -- writing -------------------------------------------------------------------
 
     def own_file(self) -> Path:
-        return self.dir / f"{self.computer}-{time.strftime('%Y-%m')}.jsonl"
+        return own_part(self.dir, f"{self.computer}-{time.strftime('%Y-%m')}", ".jsonl")
 
     def pack_file(self) -> Path:
         existing = sorted(self.dir.glob(f"{self.computer}-pack-*.jsonl")) if self.dir.is_dir() else []

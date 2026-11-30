@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.4+arne.76] - 2026-11-30
+
+### Fixed
+
+- **The shared store no longer fills the OneDrive quota with old versions.** Each computer's monthly files (`<COMPUTER>-<YYYY-MM>.vec` in the embedding store, the answer store's `.jsonl`, and the index log) are now closed at about 32 MB and continued in `-02`, `-03` and so on. OneDrive keeps a full copy of a file every time it changes, and the embedding file had grown to 2.2 GB with 458 versions, about 285 GB of version history in the UGent OneDrive. The index log moved on at 200 MB before and now does so at 32 MB too. Files already written keep their names, and `file_owner` reads the new part names.
+
 ## [0.17.4+arne.75] - 2026-11-28
 
 ### Fixed

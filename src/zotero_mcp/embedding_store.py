@@ -9,7 +9,10 @@ finds it there.
 On disk, in ``<state_dir>/embeddings/<namespace>/`` (``namespace`` names the
 provider, the model and, where it matters, the vector size):
 
-- ``<COMPUTER>-<YYYY-MM>.vec``: what that computer embedded that month.
+- ``<COMPUTER>-<YYYY-MM>.vec``: what that computer embedded that month, closed at
+  about 32 MB and continued in ``<COMPUTER>-<YYYY-MM>-<NN>.vec``. OneDrive keeps a
+  full copy of a file each time it changes, so a file that keeps growing all month
+  fills the quota with old versions; small closed parts keep that small.
 - ``<COMPUTER>-export-<NNNN>.vec``: embeddings copied from an existing index
   (``zotero-mcp shared-store setup``), about 200 MB per file.
 
@@ -54,6 +57,19 @@ HEADER_SIZE = HEADER.size  # 16
 KEY_SIZE = 32
 #: Export files are closed at about this size, so a synced folder uploads them in parts.
 EXPORT_FILE_BYTES = 200 * 1024 * 1024
+#: A computer's own monthly file is closed at about this size and continued in a new part.
+#: Every append makes OneDrive keep a full old version, so the parts stay small.
+OWN_FILE_BYTES = 32 * 1024 * 1024
+
+
+def own_part(directory: Path, base: str, suffix: str, limit: int = OWN_FILE_BYTES) -> Path:
+    """``<base><suffix>``, or the first ``<base>-<NN><suffix>`` still under ``limit``."""
+    path = directory / f"{base}{suffix}"
+    n = 1
+    while path.exists() and path.stat().st_size >= limit:
+        n += 1
+        path = directory / f"{base}-{n:02d}{suffix}"
+    return path
 
 
 def _slug(text: str) -> str:
@@ -85,7 +101,7 @@ def namespace_for(embedding_function: Any) -> str | None:
 
 def file_owner(file_name: str) -> str:
     """The computer that wrote a store file: ``DESKTOP-A-export-0001.vec`` -> ``DESKTOP-A``."""
-    m = re.match(r"^(.*?)-(?:export-\d+|pack-\d+|\d{4}-\d{2})\.\w+$", file_name)
+    m = re.match(r"^(.*?)-(?:export-\d+|pack-\d+|\d{4}-\d{2}(?:-\d{2})?)\.\w+$", file_name)
     return m.group(1) if m else file_name.rsplit(".", 1)[0]
 
 
@@ -285,7 +301,7 @@ class EmbeddingStore:
     # -- writing ---------------------------------------------------------------
 
     def own_file(self) -> Path:
-        return self.dir / f"{self.computer}-{time.strftime('%Y-%m')}.vec"
+        return own_part(self.dir, f"{self.computer}-{time.strftime('%Y-%m')}", ".vec")
 
     def put_many(self, items: Iterable[tuple[str, Sequence[float]]], path: Path | None = None) -> int:
         """Add vectors the store does not have yet, to this computer's file. Returns how many."""

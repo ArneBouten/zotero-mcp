@@ -54,7 +54,7 @@ CLAIM_TTL_SECONDS = 30 * 60
 MISSING_FILE_WAIT_SECONDS = 24 * 3600
 PACK_FILE_BYTES = 50 * 1024 * 1024
 #: A computer's monthly log file moves on to ``-02``, ``-03`` ... beyond this size.
-OWN_FILE_BYTES = 200 * 1024 * 1024
+OWN_FILE_BYTES = 32 * 1024 * 1024
 #: Compact this computer's log automatically once it holds this much ...
 AUTO_COMPACT_MIN_BYTES = 1024 * 1024 * 1024
 #: ... and less than this share of it is still the newest version of a paper.
