@@ -199,6 +199,14 @@ def _print_index_check(check) -> None:
     if check.healthy:
         print("Index OK: every indexed passage has exactly one vector.")
         return
+    if check.metadata_truncated:
+        print(
+            "DAMAGED: index_metadata.pickle was cut short by an interrupted save; "
+            f"{check.ids_mapped} id(s) could be read from it. ChromaDB cannot open the index"
+        )
+        print("until it is rebuilt. Fix: close Claude Desktop and every other MCP client,")
+        print("then run: zotero-mcp db-rebuild-vectors (copies the vectors, embeds nothing)")
+        return
     print(
         f"DAMAGED: {check.duplicate_labels} label(s) stored twice, "
         f"{check.missing_labels} id(s) pointing at a missing vector; "

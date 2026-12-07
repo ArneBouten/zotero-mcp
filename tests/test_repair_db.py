@@ -233,6 +233,20 @@ def test_vector_metadata_pickle_may_only_hold_plain_data(index):
         repair_index(config, progress=lambda _m: None)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="ChromaDB keeps the index files open in this process on Windows, so the folder cannot be renamed")
+def test_a_truncated_id_map_still_repairs(index):
+    persist, config = index
+    path = _segment_dir(persist) / "index_metadata.pickle"
+    raw = path.read_bytes()
+    path.write_bytes(raw[: int(len(raw) * 0.9)])
+
+    report = repair_index(config, progress=lambda _m: None)
+
+    assert report.excluded == {}
+    assert report.chunks_kept == ITEMS * CHUNKS
+    assert sorted(_read_back(persist)) == sorted(_ids())
+
+
 def test_missing_index_says_to_build_one(tmp_path):
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"semantic_search": {"persist_directory": str(tmp_path / "none")}}))

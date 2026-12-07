@@ -17,11 +17,9 @@ to ``<dir>.broken-<timestamp>``, when the new one is swapped in.
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
-import pickle
 import shutil
 import sqlite3
 import struct
@@ -158,13 +156,6 @@ def _seq_id(value: Any) -> int:
 # --- HNSW --------------------------------------------------------------------
 
 
-class _DataOnlyUnpickler(pickle.Unpickler):
-    """``index_metadata.pickle`` is a dict of dicts, strs and ints; refuse anything else."""
-
-    def find_class(self, module, name):
-        raise pickle.UnpicklingError(f"refusing to load {module}.{name}")
-
-
 @dataclass
 class _HnswVectors:
     rows: np.ndarray  # (elements, bytes per element), memory-mapped
@@ -210,11 +201,14 @@ def _open_hnsw(segment_dir: Path, dim: int) -> _HnswVectors:
     ):
         raise RepairError(unsupported)
 
+    from .index_repair import IndexRepairError, load_index_metadata
+
+    # A file cut short by an interrupted save still gives every id written
+    # before the cut; items with an id after it fail the vector check and are
+    # embedded again by the next update.
     try:
-        with open(segment_dir / "index_metadata.pickle", "rb") as f:
-            meta = _DataOnlyUnpickler(io.BufferedReader(f)).load()
-        id_to_label = meta["id_to_label"]
-    except Exception as e:
+        id_to_label = load_index_metadata(segment_dir / "index_metadata.pickle").id_to_label
+    except (IndexRepairError, OSError) as e:
         raise RepairError(f"cannot read {segment_dir / 'index_metadata.pickle'} ({e}). {_REBUILD_HINT}") from e
 
     rows = np.memmap(data_path, dtype=np.uint8, mode="r", shape=(count, size_per_element))

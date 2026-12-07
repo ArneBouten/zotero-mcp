@@ -20,8 +20,10 @@ them as not indexed and indexes them again from their text.
 
 from __future__ import annotations
 
+import io
 import os
 import pickle
+import pickletools
 import random
 import shutil
 import sqlite3
@@ -50,6 +52,210 @@ class IndexRepairError(RuntimeError):
     """The index could not be checked or rebuilt."""
 
 
+# --- index_metadata.pickle -------------------------------------------------------
+
+
+class _DataOnlyUnpickler(pickle.Unpickler):
+    """``index_metadata.pickle`` is a dict of dicts, strs and ints; refuse anything else."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"refusing to load {module}.{name}")
+
+
+@dataclass
+class IndexMetadata:
+    """The contents of ``index_metadata.pickle``, whole or as far as it could be read."""
+
+    data: dict
+    #: False when the file was cut short and ``data`` holds only what came before the cut.
+    complete: bool = True
+
+    @property
+    def id_to_label(self) -> dict[str, int]:
+        return self.data.get("id_to_label") or {}
+
+
+#: Opcodes that push one plain value given as their argument.
+_VALUE_OPS = frozenset({
+    "INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4", "FLOAT", "BINFLOAT",
+    "STRING", "BINSTRING", "SHORT_BINSTRING", "UNICODE", "SHORT_BINUNICODE", "BINUNICODE",
+    "BINUNICODE8", "BINBYTES", "SHORT_BINBYTES", "BINBYTES8",
+})
+
+
+def _salvage_pickle(raw: bytes) -> dict | None:
+    """Read a plain-data pickle up to where it was cut off.
+
+    A save that dies part way (the process is ended, the disk fills) leaves
+    ``index_metadata.pickle`` short, and ``pickle.load`` then gives up on the
+    whole file although nearly all of it is there. This walks the opcodes
+    instead, stops at the cut, and closes every dict and list that was still
+    being filled. Anything but plain data (a class, a reduce) is refused, as
+    by :class:`_DataOnlyUnpickler`.
+    """
+    stack: list = []
+    marks: list[int] = []
+    memo: dict = {}
+    try:
+        for op, arg, _pos in pickletools.genops(io.BytesIO(raw)):
+            name = op.name
+            if name in ("PROTO", "FRAME"):
+                continue
+            if name == "STOP":
+                break
+            if name in _VALUE_OPS:
+                stack.append(arg)
+            elif name == "NONE":
+                stack.append(None)
+            elif name in ("NEWTRUE", "NEWFALSE"):
+                stack.append(name == "NEWTRUE")
+            elif name == "EMPTY_DICT":
+                stack.append({})
+            elif name == "EMPTY_LIST":
+                stack.append([])
+            elif name == "EMPTY_TUPLE":
+                stack.append(())
+            elif name == "MARK":
+                marks.append(len(stack))
+            elif name == "MEMOIZE":
+                memo[len(memo)] = stack[-1]
+            elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
+                memo[arg] = stack[-1]
+            elif name in ("GET", "BINGET", "LONG_BINGET"):
+                stack.append(memo[arg])
+            elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
+                n = int(name[-1])
+                stack[-n:] = [tuple(stack[-n:])]
+            elif name in ("TUPLE", "LIST", "DICT"):
+                m = marks.pop()
+                items = stack[m:]
+                del stack[m:]
+                if name == "TUPLE":
+                    stack.append(tuple(items))
+                elif name == "LIST":
+                    stack.append(items)
+                else:
+                    stack.append(dict(zip(items[0::2], items[1::2])))
+            elif name == "SETITEM":
+                value = stack.pop()
+                key = stack.pop()
+                stack[-1][key] = value
+            elif name == "SETITEMS":
+                m = marks.pop()
+                items = stack[m:]
+                del stack[m:]
+                stack[-1].update(zip(items[0::2], items[1::2]))
+            elif name == "APPEND":
+                value = stack.pop()
+                stack[-1].append(value)
+            elif name == "APPENDS":
+                m = marks.pop()
+                items = stack[m:]
+                del stack[m:]
+                stack[-1].extend(items)
+            else:
+                raise IndexRepairError(f"it holds more than plain data ({name})")
+    except ValueError:
+        pass  # the opcode stream ends at the cut
+    except (IndexError, KeyError, TypeError, AttributeError) as e:
+        raise IndexRepairError(f"it is not a plain-data pickle ({e})") from e
+    # Close what was still being filled, innermost first. A key whose value
+    # was cut off is dropped.
+    while marks:
+        m = marks.pop()
+        items = stack[m:]
+        del stack[m:]
+        if not stack:
+            break
+        if isinstance(stack[-1], dict):
+            stack[-1].update(zip(items[0::2], items[1::2]))
+        elif isinstance(stack[-1], list):
+            stack[-1].extend(items)
+    return stack[0] if stack and isinstance(stack[0], dict) else None
+
+
+def load_index_metadata(path: str | os.PathLike) -> IndexMetadata:
+    """Read ``index_metadata.pickle``, recovering what it can from a truncated file.
+
+    Raises :class:`IndexRepairError` when the file holds anything but plain
+    data or nothing readable at all.
+    """
+    raw = Path(path).read_bytes()
+    try:
+        data = _DataOnlyUnpickler(io.BytesIO(raw)).load()
+    except Exception as e:
+        try:
+            data = _salvage_pickle(raw)
+        except IndexRepairError as why:
+            raise IndexRepairError(f"{path} cannot be read: {why}") from e
+        if not isinstance(data, dict) or not isinstance(data.get("id_to_label"), dict):
+            raise IndexRepairError(f"{path} cannot be read ({e})") from e
+        return IndexMetadata(data, complete=False)
+    if not isinstance(data, dict):
+        raise IndexRepairError(f"{path} does not hold the expected mapping")
+    return IndexMetadata(data)
+
+
+def _seq_id(value) -> int:
+    # Older ChromaDB stored sequence ids as big-endian blobs.
+    return int.from_bytes(value, "big") if isinstance(value, bytes) else int(value)
+
+
+def restore_index_metadata(
+    segment_dir: Path, db: sqlite3.Connection, collection: str, meta: IndexMetadata
+) -> int:
+    """Write a complete ``index_metadata.pickle`` from a truncated one; returns the ids kept.
+
+    ``id_to_label`` comes from the readable part of the old file and
+    ``label_to_id`` is its inverse. ``id_to_seq_id`` is rebuilt from the
+    metadata segment, which records the log position of every passage it
+    holds. Ids that were cut off stay out: ChromaDB cannot read their vectors,
+    so the rebuild leaves their items out and the next update indexes them
+    again.
+    """
+    id_to_label = dict(meta.id_to_label)
+    label_to_id: dict[int, str] = {}
+    for doc_id, label in list(id_to_label.items()):
+        if label in label_to_id:  # two ids on one label: trust neither
+            id_to_label.pop(label_to_id.pop(label), None)
+            id_to_label.pop(doc_id, None)
+            continue
+        label_to_id[label] = doc_id
+    row = db.execute(
+        "select c.dimension, s.id from collections c join segments s on s.collection = c.id "
+        "where c.name = ? and s.scope = 'METADATA'",
+        (collection,),
+    ).fetchone()
+    dimension, metadata_segment = row if row else (None, None)
+    vector_segment = segment_dir.name
+    saved = db.execute("select seq_id from max_seq_id where segment_id = ?", (vector_segment,)).fetchone()
+    saved_seq = _seq_id(saved[0]) if saved else 0
+    seq_ids: dict[str, int] = {}
+    if metadata_segment:
+        for doc_id, seq in db.execute(
+            "select embedding_id, seq_id from embeddings where segment_id = ?", (metadata_segment,)
+        ):
+            seq_ids[doc_id] = _seq_id(seq)
+
+    header = (segment_dir / "header.bin").read_bytes()
+    count = _HEADER.unpack_from(header)[3] if len(header) >= _HEADER.size else 0
+    data = {
+        "dimensionality": meta.data.get("dimensionality") or dimension,
+        "total_elements_added": max(
+            int(meta.data.get("total_elements_added") or 0), count, max(label_to_id, default=-1) + 1
+        ),
+        "max_seq_id": meta.data.get("max_seq_id", saved_seq),
+        "id_to_label": id_to_label,
+        "label_to_id": label_to_id,
+        "id_to_seq_id": {i: seq_ids.get(i, saved_seq) for i in id_to_label},
+    }
+    path = segment_dir / "index_metadata.pickle"
+    tmp = path.with_suffix(".pickle.tmp")
+    tmp.write_bytes(pickle.dumps(data, protocol=3))
+    os.replace(tmp, path)
+    return len(id_to_label)
+
+
 @dataclass
 class VectorIndexCheck:
     """Result of :func:`check_vector_index`."""
@@ -63,6 +269,9 @@ class VectorIndexCheck:
     untrusted_ids: set[str] = field(default_factory=set)
     #: Pending (not yet saved) changes in ChromaDB's log, by operation code.
     pending: dict[int, int] = field(default_factory=dict)
+    #: ``index_metadata.pickle`` was cut short (an interrupted save). ChromaDB
+    #: cannot open such an index at all; ``ids_mapped`` counts the ids recovered.
+    metadata_truncated: bool = False
 
     @property
     def untrusted_items(self) -> set[str]:
@@ -70,7 +279,7 @@ class VectorIndexCheck:
 
     @property
     def healthy(self) -> bool:
-        return not self.untrusted_ids
+        return not self.untrusted_ids and not self.metadata_truncated
 
 
 def _item_key(doc_id: str) -> str:
@@ -130,9 +339,14 @@ def check_vector_index(chroma_dir: str | os.PathLike, collection: str = "zotero_
     if data_path.stat().st_size < count * per_element:
         raise IndexRepairError(f"{data_path} is shorter than its header says")
 
-    with open(segment_dir / "index_metadata.pickle", "rb") as f:
-        id_map = pickle.load(f)
-    label_to_id: dict[int, str] = id_map["label_to_id"]
+    meta = load_index_metadata(segment_dir / "index_metadata.pickle")
+    if meta.complete:
+        label_to_id: dict[int, str] = meta.data["label_to_id"]
+    else:
+        # The cut usually falls in label_to_id, which is saved after
+        # id_to_label; its inverse is the complete map.
+        result.metadata_truncated = True
+        label_to_id = {label: doc_id for doc_id, label in meta.id_to_label.items()}
     result.ids_mapped = len(label_to_id)
     result.elements = count
 
@@ -212,6 +426,20 @@ def rebuild_vector_index(
         db.close()
     if dropped:
         progress(f"Dropped {dropped} pending deletes from the copy's log.")
+
+    # ChromaDB will not open an index whose id map was cut short by an
+    # interrupted save; give the copy a complete one first.
+    db = sqlite3.connect(source / "chroma.sqlite3")
+    try:
+        _, segment_dir = _vector_segment_dir(source, db, collection)
+        pickle_path = segment_dir / "index_metadata.pickle"
+        if pickle_path.exists():
+            meta = load_index_metadata(pickle_path)
+            if not meta.complete:
+                kept = restore_index_metadata(segment_dir, db, collection, meta)
+                progress(f"The id map was cut short; rebuilt it in the copy with {kept} ids.")
+    finally:
+        db.close()
 
     settings = Settings(anonymized_telemetry=False, allow_reset=False)
     src = chromadb.PersistentClient(path=str(source), settings=settings).get_collection(collection)

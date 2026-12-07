@@ -129,6 +129,70 @@ def test_rebuild_leaves_out_damaged_items_and_is_clean(index, tmp_path):
     assert col.count() == len(expected) - 50
 
 
+def _cut_id_map(segment_dir, fraction):
+    """Cut index_metadata.pickle short, as a save that dies part way does."""
+    path = segment_dir / "index_metadata.pickle"
+    raw = path.read_bytes()
+    path.write_bytes(raw[: int(len(raw) * fraction)])
+    return raw
+
+
+def test_a_truncated_id_map_is_read_as_far_as_it_goes(index):
+    import pickle
+
+    from zotero_mcp.index_repair import load_index_metadata
+
+    path, ids = index
+    seg = _segment(path)
+    whole = pickle.loads(_cut_id_map(seg, 0.6))
+    meta = load_index_metadata(seg / "index_metadata.pickle")
+    assert not meta.complete
+    assert 0 < len(meta.id_to_label) <= len(whole["id_to_label"])
+    assert all(whole["id_to_label"][i] == label for i, label in meta.id_to_label.items())
+
+
+def test_check_reports_a_truncated_id_map(index):
+    import pickle
+
+    path, ids = index
+    whole = pickle.loads(_cut_id_map(_segment(path), 0.9))
+    check = check_vector_index(path)
+    assert check.metadata_truncated and not check.healthy
+    assert check.ids_mapped == len(whole["id_to_label"])  # the cut fell after id_to_label
+    assert not check.untrusted_ids
+
+
+def test_a_truncated_id_map_refuses_anything_but_plain_data(tmp_path):
+    import pickle
+
+    from zotero_mcp.index_repair import IndexRepairError, load_index_metadata
+
+    path = tmp_path / "index_metadata.pickle"
+    raw = pickle.dumps({"id_to_label": {"a": 1}, "extra": random.Random(1)})
+    path.write_bytes(raw[:-3])
+    with pytest.raises(IndexRepairError, match="plain data"):
+        load_index_metadata(path)
+
+
+@pytest.mark.parametrize("fraction", [0.9, 0.3])
+def test_rebuild_restores_a_truncated_id_map(index, tmp_path, fraction):
+    path, ids = index
+    _cut_id_map(_segment(path), fraction)
+    messages = []
+    result = rebuild_vector_index(path, tmp_path / "work", progress=messages.append)
+
+    assert any("cut short" in m for m in messages)
+    assert check_vector_index(result["target"]).healthy
+    lost = set(result["left_out_items"])
+    assert result["copied"] == len([i for i in ids if i.split("#")[0] not in lost])
+    if fraction == 0.9:
+        assert not lost  # id_to_label came through whole
+    else:
+        assert lost and len(lost) < len({i.split("#")[0] for i in ids})
+    # The damaged source is left as it was.
+    assert check_vector_index(path).metadata_truncated
+
+
 def test_rebuild_refuses_an_occupied_work_dir(index, tmp_path):
     from zotero_mcp.index_repair import IndexRepairError
 

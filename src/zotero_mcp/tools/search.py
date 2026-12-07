@@ -162,6 +162,12 @@ def _index_integrity(persist_directory: str | None, collection: str | None = Non
         return f"could not be checked ({e})"
     if check.healthy:
         line = "intact — every indexed passage has exactly one vector"
+    elif check.metadata_truncated:
+        line = (
+            "DAMAGED — index_metadata.pickle was cut short by an interrupted save, so "
+            "the index cannot be opened. Close every MCP client and run "
+            "`zotero-mcp db-rebuild-vectors`; it copies the vectors and embeds nothing."
+        )
     else:
         line = (
             f"DAMAGED — {len(check.untrusted_ids)} passage(s) in "

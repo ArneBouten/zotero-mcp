@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.4+arne.77] - 2026-12-07
+
+### Fixed
+
+- **A search index whose id map was cut short can be repaired again without re-embedding.** When a save of `index_metadata.pickle` dies part way (the process is ended while it writes, as happened on 4 December), `db-check`, `db-rebuild-vectors` and `repair-db` all gave up on the file, and the only way out offered was `update-db --force-rebuild`, which embeds the whole library again. They now read the file as far as it goes (plain data only, as before): `db-check` and the search status report the truncation, `db-rebuild-vectors` writes a complete id map into its copy (`label_to_id` from `id_to_label`, `id_to_seq_id` from the metadata segment) before copying the vectors, and `repair-db` uses every id that came through. Ids lost after the cut leave their items out, and the next `update-db` indexes those again.
+
 ## [0.17.4+arne.76] - 2026-11-30
 
 ### Fixed
