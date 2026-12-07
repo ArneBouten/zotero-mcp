@@ -2040,6 +2040,17 @@ def get_search_database_status(*, ctx: Context) -> str:
             )
         output.append(f"**Embedding Model:** {collection_info.get('embedding_model', 'Unknown')}")
         output.append(f"**Database Path:** {collection_info.get('persist_directory', 'Unknown')}")
+        try:
+            from zotero_mcp.chroma_client import _update_holder_elsewhere
+
+            holder = _update_holder_elsewhere()
+        except Exception:
+            holder = None
+        if holder:
+            output.append(
+                f"**Update Running:** in process {holder}; searches wait for it to finish, "
+                "so they cannot damage the index"
+            )
 
         if collection_info.get("initialized") is False and not collection_info.get("error"):
             output.append("**Status:** Not initialized — run zotero_update_search_database first.")

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.4+arne.78] - 2026-12-07
+
+### Fixed
+
+- **A search no longer hangs, or risks damaging the index, while another process updates it.** ChromaDB is not safe for two processes using one index at once, and a search is not read-only: opening or querying the index applies the changes logged since it was loaded and saves the vector index. On 7 December a search in the server hung for 40 minutes while a catch-up update ran in another process, and the server had to be ended. The MCP server and its search worker now check the update lock before they open or search the index. While another live process holds it, they wait up to 20 seconds for it to be released and then read a freshly loaded index; if the update is still running, the search returns at once with the reason ("being updated by another zotero-mcp process (pid …); try again in a few minutes") instead of hanging. The status tool shows a running update. The command line and the update itself are unchanged: they take the lock.
+
 ## [0.17.4+arne.77] - 2026-12-07
 
 ### Fixed

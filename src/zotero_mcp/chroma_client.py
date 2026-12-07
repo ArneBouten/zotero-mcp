@@ -34,7 +34,12 @@ from zotero_mcp.embeddings.providers import (  # noqa: F401
     ensure_embedding_functions_registered,
 )
 from zotero_mcp.embeddings.registry import create_embedding_function, merge_env_config
-from zotero_mcp.index_generation import drop_cached_system, refresh_if_changed_elsewhere
+from zotero_mcp.index_generation import (
+    IndexBusyError,
+    drop_cached_system,
+    reads_guarded,
+    refresh_if_changed_elsewhere,
+)
 from zotero_mcp.utils import ensure_private_dir, install_hint, suppress_stdout
 
 try:
@@ -138,6 +143,9 @@ class ChromaClient:
         # the registry lookup used when a persisted collection config is
         # rebuilt below (issue #382).
         ensure_embedding_functions_registered()
+
+        # Not while another process updates the index (see guard_reads).
+        wait_for_update_elsewhere(self.persist_directory)
 
         # Vectors another process added since this process loaded the index
         # are invisible to the cached copy; load it afresh in that case.
@@ -493,6 +501,10 @@ class ChromaClient:
         Returns:
             Search results from ChromaDB
         """
+        # A worker keeps its client between searches, so check here too.
+        persist = getattr(self, "persist_directory", None)
+        if persist and wait_for_update_elsewhere(persist):
+            self._reopen()
         try:
             query_kwargs = {
                 "n_results": n_results,
@@ -989,6 +1001,68 @@ class ChromaClient:
         except Exception as e:
             logger.error(f"Error updating document metadata: {e}")
             raise
+
+
+#: How long a read waits for an update in another process to finish before it
+#: gives up with :class:`IndexBusyError`. Below Claude Desktop's request
+#: timeout, so the user gets the reason rather than a timed-out call.
+UPDATE_WAIT_SECONDS = 20.0
+_UPDATE_POLL_SECONDS = 0.5
+
+
+def _update_holder_elsewhere() -> int | None:
+    """The pid of another live process holding the update lock, or None.
+
+    Reads the pid the holder wrote first and probes the lock only when that
+    process is alive and is not this one, so the probe (which takes the lock
+    for a moment when it is free) is rare.
+    """
+    from zotero_mcp import semantic_search
+
+    lock_path = semantic_search._update_lock_path()
+    if not lock_path.exists():
+        return None
+    pid, alive = semantic_search.read_lock_holder(lock_path)
+    if not pid or not alive or pid == os.getpid():
+        return None
+    try:
+        with open(lock_path, "a") as fd:
+            if semantic_search._try_lock(fd):
+                semantic_search._unlock(fd)
+                return None
+    except OSError:
+        return None
+    return pid
+
+
+def wait_for_update_elsewhere(persist_directory: str, timeout: float | None = None) -> bool:
+    """Wait while another process holds the update lock, in a guarded process.
+
+    Returns True when it waited (the update has finished, and this process's
+    cached copy of the index was dropped, since the update changed it), False
+    when nothing was running. Raises :class:`IndexBusyError` when the update
+    is still running after ``timeout`` seconds.
+    """
+    if not reads_guarded():
+        return False
+    holder = _update_holder_elsewhere()
+    if holder is None:
+        return False
+    limit = UPDATE_WAIT_SECONDS if timeout is None else timeout
+    logger.info("The index is being updated by process %s; waiting up to %d s before reading it.", holder, limit)
+    started = time.monotonic()
+    while holder is not None:
+        if time.monotonic() - started >= limit:
+            raise IndexBusyError(
+                f"The semantic search index is being updated by another zotero-mcp process "
+                f"(pid {holder}). Searching it during the update could damage it, so this "
+                "search waits for the update; try again in a few minutes. "
+                "`zotero-mcp db-status` shows how far the update is."
+            )
+        time.sleep(_UPDATE_POLL_SECONDS)
+        holder = _update_holder_elsewhere()
+    drop_cached_system(persist_directory)
+    return True
 
 
 def create_chroma_client(

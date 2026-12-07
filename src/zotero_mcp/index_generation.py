@@ -26,6 +26,34 @@ from pathlib import Path
 #: Index directory (absolute) -> generation this process last saw.
 _seen: dict[str, str] = {}
 
+#: Whether this process waits for another process's index update before it
+#: reads the index (the MCP server and its search worker; see
+#: :func:`guard_reads`).
+_reads_guarded = False
+
+
+class IndexBusyError(RuntimeError):
+    """Another process is updating the index; reading it now could damage it."""
+
+
+def guard_reads() -> None:
+    """Make this process wait for another process's index update before it reads.
+
+    ChromaDB is not safe for two processes using one index directory at once,
+    and a read is not read-only: opening or searching the index applies the
+    logged changes it has not seen to the vector index, and saves it. While an
+    update in another process writes, a search in the server could therefore
+    hang, or save a vector index that is out of date over the update's. The
+    MCP server and its search worker call this at startup; an update itself
+    and the command-line tools do not, since they take the update lock.
+    """
+    global _reads_guarded
+    _reads_guarded = True
+
+
+def reads_guarded() -> bool:
+    return _reads_guarded
+
 
 def generation_path(persist_directory: str | os.PathLike) -> Path:
     """The generation file for an index directory: ``<dir>.generation`` beside it."""

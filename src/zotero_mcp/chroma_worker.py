@@ -423,9 +423,16 @@ _shared_lock = threading.Lock()
 
 
 def enable_worker_mode() -> None:
-    """Make :func:`shared_client` hand out worker-backed clients (the MCP server does this)."""
+    """Make :func:`shared_client` hand out worker-backed clients (the MCP server does this).
+
+    The server also waits for an index update in another process before it
+    reads the index (:func:`zotero_mcp.index_generation.guard_reads`).
+    """
     global _enabled
     _enabled = True
+    from zotero_mcp.index_generation import guard_reads
+
+    guard_reads()
 
 
 def shared_client(config_path: str | None, idle_minutes: float) -> WorkerChromaClient | None:
@@ -522,6 +529,11 @@ def main() -> None:
     replies = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     config_path = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+    # The worker reads the index for the server, so it waits for updates
+    # elsewhere as the server would.
+    from zotero_mcp.index_generation import guard_reads
+
+    guard_reads()
     _serve(config_path, sys.stdin.buffer, replies)
 
 
