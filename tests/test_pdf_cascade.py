@@ -444,6 +444,7 @@ class TestTryAttachOaPdf:
             return _FakeHTTPResponse(404)
 
         monkeypatch.setattr(requests, "get", fake_get)
+        _allow_ssrf_guard(monkeypatch)
         result = _try_attach_oa_pdf(zot, "ITEM1", doi, dummy_ctx,
                                     crossref_metadata=None)
         assert "PDF attached" in result

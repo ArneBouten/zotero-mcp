@@ -88,7 +88,11 @@ def _publisher_pdf():
     pdf = MagicMock()
     pdf.status_code = 200
     pdf.headers = {"Content-Type": "application/pdf"}
-    with patch("zotero_mcp.tools._helpers.requests.get", return_value=pdf) as m:
+    # The SSRF guard resolves the host; keep the test off real DNS, which a
+    # sandboxed or filtered resolver may answer with private addresses.
+    with patch("zotero_mcp.tools._helpers._url_resolves_to_public_host",
+               return_value=True), \
+         patch("zotero_mcp.tools._helpers.requests.get", return_value=pdf) as m:
         _helpers._guarded_pdf_get("https://example.com/a.pdf", DummyContext())
     return _captured(m)
 
