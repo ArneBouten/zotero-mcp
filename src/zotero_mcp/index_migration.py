@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -88,6 +89,52 @@ class MigrationReport:
     parent_hints_set: int = 0
     # Article records in the 0.17 layout: nothing to migrate, they keep working.
     legacy_records: int = 0
+    # The copy of the index taken before the first write (this build), and
+    # whether it was taken by this run or kept from an earlier, unfinished one.
+    backup_directory: str | None = None
+    backup_reused: bool = False
+
+
+#: Backups of the index taken by migrate-index sit beside it under this name.
+BACKUP_PREFIX = ".before-migrate-"
+
+
+def _folder_size(path: Path) -> int:
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def backup_index(persist_dir: Path, progress: Callable[[str], None] = print) -> tuple[Path, bool]:
+    """Copy the index folder beside itself before migrate-index writes to it: ``(copy, reused)``.
+
+    ChromaDB is not safe against a process that is ended while it writes: a
+    migration cut off part way left the vector index unreadable ("Failed to
+    apply logs to the hnsw segment writer"), and running it again failed on
+    that. The copy is the way back. A copy left by an earlier run that did not
+    finish is kept and reused, as it is the index from before any change.
+    Refuses (MigrationError) when the disk has too little room for a copy.
+    """
+    earlier = sorted(persist_dir.parent.glob(f"{persist_dir.name}{BACKUP_PREFIX}*"))
+    if earlier:
+        progress(f"Keeping the copy from an earlier run: {earlier[-1]}")
+        return earlier[-1], True
+    from datetime import datetime
+
+    size = _folder_size(persist_dir)
+    free = shutil.disk_usage(persist_dir.parent).free
+    # The copy, and room for the migration itself to grow the database.
+    need = int(size * 1.15) + 2 * 2**30
+    if free < need:
+        raise MigrationError(
+            f"not enough free disk space to copy the index first: about {need / 2**30:.1f} GB is needed "
+            f"and {free / 2**30:.1f} GB is free on {persist_dir.parent}. Free some space, or copy "
+            f"{persist_dir} somewhere yourself and run this again with --no-backup."
+        )
+    target = persist_dir.with_name(f"{persist_dir.name}{BACKUP_PREFIX}{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    progress(f"Copying the index ({size / 2**30:.1f} GB) to {target} first; that copy is the way back ...")
+    partial = target.with_name(target.name + ".partial")
+    shutil.copytree(persist_dir, partial)
+    partial.rename(target)
+    return target, False
 
 
 def _after_rename() -> None:
@@ -723,6 +770,7 @@ def migrate_index(
     progress: Callable[[str], None] = print,
     sources: LocalSources | None = None,
     parents_of: Callable[[list[str]], dict[str, str | None]] | None = None,
+    backup: bool = False,
 ) -> MigrationReport:
     """Split the configured index into an article and a passage collection, then re-key its passages.
 
@@ -791,19 +839,35 @@ def migrate_index(
     if not report.needed and not report.parent_hints_missing:
         return report
 
-    client = create_chroma_client(config_path, persist_directory=str(persist_dir))
-    if report.needed:
-        _split(client, report, layout, unmigrated, stray_articles, stray_passages, progress)
+    if backup:
+        copy, report.backup_reused = backup_index(persist_dir, progress)
+        report.backup_directory = str(copy)
+    try:
+        client = create_chroma_client(config_path, persist_directory=str(persist_dir))
+        if report.needed:
+            _split(client, report, layout, unmigrated, stray_articles, stray_passages, progress)
 
-    if report.legacy_passages:
-        progress(f"Re-keying the passages of {report.legacy_items} items to their attachments ...")
-        with _sources_or(sources, config_path) as src:
-            rekey_legacy_passages(
-                str(persist_dir), collection_name, client, src, report, progress, config_path=config_path
-            )
-    if report.parent_hints_missing:
-        with _sources_or(sources, config_path) as src:
-            backfill_parent_hints(client, src, report, progress, parents_of)
+        if report.legacy_passages:
+            progress(f"Re-keying the passages of {report.legacy_items} items to their attachments ...")
+            with _sources_or(sources, config_path) as src:
+                rekey_legacy_passages(
+                    str(persist_dir), collection_name, client, src, report, progress, config_path=config_path
+                )
+        if report.parent_hints_missing:
+            with _sources_or(sources, config_path) as src:
+                backfill_parent_hints(client, src, report, progress, parents_of)
+    except MigrationError:
+        raise
+    except Exception as e:
+        if not report.backup_directory:
+            raise
+        # A ChromaDB error part way usually means the index can no longer be
+        # written; running again on it fails the same way. Say how to go back.
+        raise MigrationError(
+            f"the index could not be written ({e}). The copy from before the migration is "
+            f"{report.backup_directory}: close every zotero-mcp process (Claude Desktop), rename "
+            f"{persist_dir} aside, rename the copy to {persist_dir.name}, and run migrate-index again."
+        ) from e
     return report
 
 

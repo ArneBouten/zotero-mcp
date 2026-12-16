@@ -942,3 +942,54 @@ def test_rekeyed_passages_keep_this_builds_labels():
     assert out["id"] == "ATTKEY01#3"
     assert {k: out["metadata"][k] for k in labels} == labels
     assert out["metadata"]["section"] == "Results" and out["metadata"]["page"] == 5
+
+
+def test_migrate_index_copies_the_index_before_it_writes_and_reuses_that_copy(index, monkeypatch):
+    """An interrupted migration can leave ChromaDB unreadable; the copy beside the index is the way back."""
+    directory, config = index
+    _seed_split(directory)
+    report = migrate_index(config, sources=_sources(config), backup=True, **QUIET)
+    copy = Path(report.backup_directory)
+    assert copy.parent == Path(directory).parent and copy.name.startswith(Path(directory).name + ".before-migrate-")
+    assert (copy / "chroma.sqlite3").exists() and not report.backup_reused
+    # The copy is the index as it was: its passages still carry the item's key.
+    assert set(_read(str(copy), PASSAGES)) == {f"{ITEM}#{n}" for n in range(3)}
+
+    # A later run on an index that still needs work keeps that first copy rather than copying again.
+    _seed_split(directory, key="ITEMKEY2")
+    report = migrate_index(config, sources=_sources(config), backup=True, **QUIET)
+    assert report.backup_directory == str(copy) and report.backup_reused
+
+
+def test_migrate_index_refuses_to_start_without_room_for_the_copy(index, monkeypatch):
+    from collections import namedtuple
+
+    directory, config = index
+    _seed_split(directory)
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(index_migration.shutil, "disk_usage", lambda _p: usage(10, 10, 0))
+    before = _all_files(directory)
+    with pytest.raises(index_migration.MigrationError, match="--no-backup"):
+        migrate_index(config, sources=_sources(config), backup=True, **QUIET)
+    assert _all_files(directory) == before  # nothing written
+
+
+def test_an_update_leaves_a_whole_0_17_index_to_migrate_index(monkeypatch):
+    """Re-keying hundreds of thousands of passages is migrate-index's job: it copies the index first."""
+    from zotero_mcp import semantic_search
+
+    class _Client:
+        persist_directory = "unused"
+        collection_name = NAME
+
+        def index_layout(self):
+            return {"legacy_passages": 5000, "legacy_passage_items": 300}
+
+    search = object.__new__(semantic_search.ZoteroSemanticSearch)
+    search.chroma_client = _Client()
+    called = []
+    monkeypatch.setattr(index_migration, "rekey_legacy_passages", lambda *a, **k: called.append(1))
+    stats: dict = {}
+    search._rekey_legacy_passages(stats)
+    assert called == []
+    assert "migrate-index" in stats["passages_rekeyed"]["note"]

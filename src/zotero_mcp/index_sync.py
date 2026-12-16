@@ -50,6 +50,15 @@ logger = logging.getLogger(__name__)
 
 #: A claim older than this is taken to have been abandoned.
 CLAIM_TTL_SECONDS = 30 * 60
+#: The index layout this build writes: 2 = every record keyed by its own Zotero item
+#: (upstream 0.18, #826). Records without a ``layout`` come from 0.17 and earlier
+#: (arne.78), whose passages are keyed by their parent item.
+LAYOUT = 2
+#: The item of the record that says which layout a computer now writes. Sent as a
+#: claim, so a computer on 0.17 files it among the claims, where it matches no paper.
+LAYOUT_MARK = "__layout__"
+#: A computer whose newest record is older than this no longer holds the others back.
+PEER_ACTIVE_SECONDS = 30 * 24 * 3600
 #: How long a paper whose attachment file has not arrived here is left to the other computer.
 MISSING_FILE_WAIT_SECONDS = 24 * 3600
 PACK_FILE_BYTES = 50 * 1024 * 1024
@@ -100,8 +109,19 @@ class IndexSync:
             "CREATE TABLE IF NOT EXISTS claims (item TEXT PRIMARY KEY, t REAL, who TEXT)",
             "CREATE TABLE IF NOT EXISTS applied (item TEXT PRIMARY KEY, t REAL, who TEXT)",
             "CREATE TABLE IF NOT EXISTS missing (item TEXT PRIMARY KEY, since REAL)",
+            # The layout each computer's newest record was written in, and papers
+            # this computer holds back from the log while another one is on 0.17.
+            "CREATE TABLE IF NOT EXISTS peers (who TEXT PRIMARY KEY, t REAL, layout INTEGER)",
+            "CREATE TABLE IF NOT EXISTS held (item TEXT PRIMARY KEY)",
         ):
             self._db.execute(ddl)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(pubs)")}
+        if "layout" not in columns:
+            # Publications read before this build knew layouts are re-read, so
+            # each gets the layout it was written in.
+            self._db.execute("ALTER TABLE pubs ADD COLUMN layout INTEGER")
+            self._db.execute("DELETE FROM pubs")
+            self._db.execute("DELETE FROM files")
         self._db.commit()
         self._lock = threading.RLock()
         self._touched: set[str] = set()
@@ -206,6 +226,10 @@ class IndexSync:
 
     def _index_record(self, rec: dict, file: str, offset: int, length: int) -> None:
         item, t, who = rec["item"], float(rec["t"]), rec.get("by", "")
+        layout = int(rec.get("layout") or 1)
+        self._db.execute(
+            "INSERT INTO peers VALUES (?, ?, ?) ON CONFLICT(who) DO UPDATE SET t = excluded.t, "
+            "layout = excluded.layout WHERE excluded.t >= peers.t", (who, t, layout))
         if rec.get("claim"):
             self._db.execute(
                 "INSERT INTO claims VALUES (?, ?, ?) ON CONFLICT(item) DO UPDATE SET t = excluded.t, "
@@ -213,11 +237,37 @@ class IndexSync:
             return
         fp = None if rec.get("deleted") else canonical_fingerprint(rec.get("rows") or [])
         self._db.execute(
-            "INSERT INTO pubs VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(item) DO UPDATE SET "
+            "INSERT INTO pubs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(item) DO UPDATE SET "
             "t = excluded.t, who = excluded.who, file = excluded.file, offset = excluded.offset, "
-            "length = excluded.length, fp = excluded.fp, deleted = excluded.deleted "
+            "length = excluded.length, fp = excluded.fp, deleted = excluded.deleted, layout = excluded.layout "
             "WHERE excluded.t > pubs.t OR (excluded.t = pubs.t AND excluded.who > pubs.who)",
-            (item, t, who, file, offset, length, fp, 1 if rec.get("deleted") else 0))
+            (item, t, who, file, offset, length, fp, 1 if rec.get("deleted") else 0, layout))
+
+    # -- computers on another layout ---------------------------------------------------
+
+    def old_layout_computers(self) -> list[str]:
+        """Other computers whose newest record (in the last 30 days) is in the layout of 0.17.
+
+        Exchanging papers with one would loop for ever: each rewrites the other's
+        papers in its own layout and publishes them again. Until it runs this
+        build too, this computer neither copies its papers nor publishes its own
+        (they are kept, and go out once it has caught up).
+        """
+        self.refresh()
+        since = time.time() - PEER_ACTIVE_SECONDS
+        with self._lock:
+            return [who for who, layout in self._db.execute(
+                "SELECT who, layout FROM peers WHERE who != ? AND t >= ? AND layout < ?",
+                (self.computer, since, LAYOUT))]
+
+    def announce_layout(self) -> None:
+        """Tell the other computers which layout this one writes, once it does not say so yet."""
+        with self._lock:
+            row = self._db.execute("SELECT layout FROM peers WHERE who = ?", (self.computer,)).fetchone()
+        if row and int(row[0] or 1) >= LAYOUT:
+            return
+        self._append([{"item": LAYOUT_MARK, "t": time.time(), "by": self.computer,
+                       "claim": True, "layout": LAYOUT}], self._own_file())
 
     def _read(self, file: str, offset: int, length: int) -> dict:
         with open(self.dir / file, "rb") as f:
@@ -265,7 +315,8 @@ class IndexSync:
 
     def claim(self, keys: Iterable[str]) -> None:
         now = time.time()
-        self._append([{"item": k, "t": now, "by": self.computer, "claim": True} for k in keys], self._own_file())
+        self._append([{"item": k, "t": now, "by": self.computer, "claim": True, "layout": LAYOUT} for k in keys],
+                     self._own_file())
 
     def claimed_elsewhere(self, keys: Iterable[str]) -> set[str]:
         """Papers the other computer started on in the last 30 minutes and has not published yet."""
@@ -341,11 +392,27 @@ class IndexSync:
         self.refresh()
         with self._lock:
             if keys is None:
-                keys, self._touched = sorted(self._touched), set()
+                held = [row[0] for row in self._db.execute("SELECT item FROM held")]
+                keys, self._touched = sorted(self._touched | set(held)), set()
             else:
                 keys = sorted(set(keys))
         if not keys:
             return 0
+        old = self.old_layout_computers()
+        if old:
+            with self._lock:
+                self._db.executemany("INSERT OR IGNORE INTO held VALUES (?)", [(k,) for k in keys])
+                self._db.commit()
+            logger.warning(
+                f"Index log: {', '.join(old)} still runs the 0.17 layout; {len(keys)} paper(s) are kept "
+                "here and published once it runs this version too."
+            )
+            if log:
+                log(f"  {len(keys)} papers kept back: {', '.join(old)} still runs zotero-mcp 0.17")
+            return 0
+        with self._lock:
+            self._db.execute("DELETE FROM held")
+            self._db.commit()
         prepare = getattr(self.client.embedding_function, "_prepare_document", lambda t: t)
         done = unchanged = 0
         for i in range(0, len(keys), batch):
@@ -368,12 +435,12 @@ class IndexSync:
                     if newest.get(k) == (canonical_fingerprint(entries), 0):
                         unchanged += 1
                         continue
-                    records.append({"item": k, "t": now, "by": self.computer, "rows": entries})
+                    records.append({"item": k, "t": now, "by": self.computer, "rows": entries, "layout": LAYOUT})
                 else:
                     if k in newest and newest[k][1]:
                         unchanged += 1
                         continue
-                    records.append({"item": k, "t": now, "by": self.computer, "deleted": True})
+                    records.append({"item": k, "t": now, "by": self.computer, "deleted": True, "layout": LAYOUT})
             self._append(records, self._pack_file() if pack else self._own_file())
             done += len(records)
             if log and ((done + unchanged) % 500 < batch or done + unchanged == len(keys)):
@@ -404,15 +471,24 @@ class IndexSync:
                 ks = list(set(keys))
                 marks = ",".join("?" * len(ks))
                 rows = self._db.execute(
-                    f"SELECT p.item, p.t, p.who, p.file, p.offset, p.length, p.deleted, a.t FROM pubs p "
+                    f"SELECT p.item, p.t, p.who, p.file, p.offset, p.length, p.deleted, a.t, p.layout FROM pubs p "
                     f"LEFT JOIN applied a ON a.item = p.item WHERE p.item IN ({marks})", ks).fetchall() if ks else []
             else:
                 rows = self._db.execute(
-                    "SELECT p.item, p.t, p.who, p.file, p.offset, p.length, p.deleted, a.t FROM pubs p "
+                    "SELECT p.item, p.t, p.who, p.file, p.offset, p.length, p.deleted, a.t, p.layout FROM pubs p "
                     "LEFT JOIN applied a ON a.item = p.item WHERE p.who != ? AND (a.t IS NULL OR p.t > a.t)",
                     (self.computer,)).fetchall()
-        todo = [r for r in rows if force or (r[2] != self.computer and (r[7] is None or r[1] > r[7]))]
+        todo = [r[:8] for r in rows if force or (r[2] != self.computer and (r[7] is None or r[1] > r[7]))
+                if int(r[8] or 1) >= LAYOUT]
         result = {"copied": 0, "deleted": 0, "waiting": 0}
+        # A 0.17 computer's publication keys passages by their parent item: copied
+        # into this layout it would stand beside the attachment's own passages, and
+        # this computer's next publication would rewrite it on the other one. Left
+        # alone; that computer publishes the paper again once it runs this version.
+        old_layout = sum(1 for r in rows if int(r[8] or 1) < LAYOUT
+                         and (force or (r[2] != self.computer and (r[7] is None or r[1] > r[7]))))
+        if old_layout:
+            result["old_layout"] = old_layout
         if not todo:
             return result
         prepare = getattr(self.client.embedding_function, "_prepare_document", lambda t: t)
@@ -557,7 +633,9 @@ class IndexSync:
                     if i % 500 == 0:
                         log(f"  {i}/{len(keep)} papers rewritten")
                 for item, t in claims:
-                    out.write((json.dumps({"item": item, "t": t, "by": self.computer, "claim": True},
+                    # Rewritten by this build, so in its layout (the layout mark among them).
+                    out.write((json.dumps({"item": item, "t": t, "by": self.computer, "claim": True,
+                                           "layout": LAYOUT},
                                           separators=(",", ":")) + "\n").encode("utf-8"))
                 out.flush()
                 os.fsync(out.fileno())
@@ -681,4 +759,9 @@ def attach(client: Any, semantic_config: dict | None) -> IndexSync | None:
         logger.warning(f"Shared index log unavailable ({e}); this index is kept on its own.")
         return None
     client.index_sync = sync
+    try:
+        sync.refresh(force=True)
+        sync.announce_layout()
+    except Exception as e:
+        logger.debug(f"Index log: could not announce this computer's layout ({e})")
     return sync

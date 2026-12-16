@@ -570,6 +570,10 @@ def _provider_label(provider: str) -> str:
 
 
 def _print_migration_report(report) -> None:
+    if getattr(report, "backup_directory", None):
+        how = "kept from an earlier run" if report.backup_reused else "taken before any change"
+        print(f"Copy of the index {how}: {report.backup_directory}\n"
+              "Remove it once searches work as before.")
     if not report.needed and report.legacy_records:
         if report.passage_records:
             print("Nothing to migrate: this index already keeps its passages in their own collection.")
@@ -1561,6 +1565,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     migrate_index_parser.add_argument("--dry-run", action="store_true",
                                       help="Report what would change; change nothing")
+    migrate_index_parser.add_argument("--no-backup", action="store_true",
+                                      help="Do not copy the index beside itself first (you have your own copy)")
     migrate_index_parser.add_argument("--config-path",
                                       help="Path to semantic search configuration file")
 
@@ -2249,6 +2255,7 @@ def main():
                 report = migrate_index(
                     str(config_path),
                     dry_run=args.dry_run,
+                    backup=not getattr(args, "no_backup", False),
                     # Without a local database the attachments' parents come from the web API.
                     parents_of=None if is_local_mode() else (
                         lambda keys: create_semantic_search(str(config_path))._attachment_parents(keys)

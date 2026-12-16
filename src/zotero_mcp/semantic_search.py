@@ -1225,6 +1225,8 @@ def _drop_missing_documents(results: dict) -> int:
 # and abstract. A pool sized at a few passages per wanted result is therefore
 # swallowed by one or two papers (8 requested, 3 returned; 5 requested, one
 # book returned). The pool is fetched wide and thinned per paper instead.
+#: Items with 0.17-layout passages an update re-keys itself; above this it asks for migrate-index.
+_UPDATE_REKEY_LIMIT = 200
 _DEFAULT_PASSAGE_POOL = 200
 _MAX_PASSAGE_POOL = 1000
 _DEFAULT_PASSAGES_PER_ITEM = 2
@@ -3476,6 +3478,19 @@ class ZoteroSemanticSearch:
         if not isinstance(layout, dict) or not layout.get("legacy_passages"):
             return
         from . import index_migration
+
+        # A whole 0.17 index is migrate-index's job, which copies the index
+        # before it rewrites it: an update cut off half way through re-keying
+        # hundreds of thousands of passages can leave ChromaDB unreadable. An
+        # update finishes only what a migration left (a few items).
+        if int(layout.get("legacy_passage_items") or 0) > _UPDATE_REKEY_LIMIT:
+            note = (
+                f"{layout['legacy_passage_items']} items still have passages in the layout of 0.17; "
+                "run `zotero-mcp migrate-index` first (it copies the index before it changes it)."
+            )
+            _report(note + "\n")
+            stats["passages_rekeyed"] = {"items": 0, "passages": 0, "note": note}
+            return
 
         report = index_migration.MigrationReport(self.chroma_client.persist_directory, dry_run=False)
         try:

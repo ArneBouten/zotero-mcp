@@ -368,3 +368,48 @@ def test_a_log_file_that_shrank_is_read_anew_with_its_new_offsets(tmp_path):
     log.write_bytes(b"".join(line for line in lines if b'"claim"' not in line))
     assert laptop.index_sync.pull()["copied"] == 1
     assert _state(laptop) == _state(pc)
+
+
+# -- a computer still on 0.17 (records without a layout) -------------------------------
+
+
+def _old_record(c, key, t=None):
+    """A publication as zotero-mcp 0.17 (arne.78) writes it: no ``layout``, passages keyed by the item."""
+    docs, metas, ids, _vecs = _paper(key)
+    rows = [{"id": i, "doc": d, "meta": m} for i, d, m in zip(ids, docs, metas)]
+    c.index_sync._append([{"item": key, "t": t or time.time(), "by": c.index_sync.computer, "rows": rows}],
+                         c.index_sync._own_file())
+
+
+def test_nothing_goes_either_way_while_the_other_computer_runs_0_17(tmp_path):
+    """Mixed versions rewrite each other's papers for ever; this build waits for the other to catch up."""
+    pc, laptop = _computer(tmp_path, "PC"), _computer(tmp_path, "LAPTOP")
+    _old_record(laptop, "OLDPAPER")
+    _add(pc, "AAA")
+    assert pc.index_sync.old_layout_computers() == ["LAPTOP"]
+    assert pc.index_sync.publish() == 0  # kept back, not lost
+    result = pc.index_sync.pull()
+    assert result["copied"] == 0 and result["old_layout"] == 1
+    assert not pc.collection.get(ids=["OLDPAPER#0"])["ids"]
+
+    # Held papers survive a restart of the server.
+    again = isync.IndexSync(pc, pc.index_sync.store, root=tmp_path / "shared" / "index",
+                            state_dir=tmp_path / "PC" / "sync", computer="PC")
+    # The laptop is upgraded: it says so, and the kept papers go out.
+    laptop.index_sync.announce_layout()
+    assert again.old_layout_computers() == []
+    assert again.publish() == 1
+    assert laptop.index_sync.pull()["copied"] == 1
+    assert _state(laptop) == _state(pc)
+
+
+def test_the_layout_mark_is_a_claim_on_no_paper(tmp_path):
+    """0.17 files the mark among its claims, where it matches no paper; this build skips it too."""
+    pc, laptop = _computer(tmp_path, "PC"), _computer(tmp_path, "LAPTOP")
+    laptop.index_sync.announce_layout()
+    laptop.index_sync.announce_layout()  # said once is enough
+    lines = [ln for p in (tmp_path / "shared" / "index").glob("LAPTOP-*.jsonl") for ln in p.read_text().splitlines()]
+    assert len(lines) == 1 and '"claim":true' in lines[0] and isync.LAYOUT_MARK in lines[0]
+    assert pc.index_sync.claimed_elsewhere(["AAA"]) == set()
+    assert pc.index_sync.pull() == {"copied": 0, "deleted": 0, "waiting": 0}
+    assert pc.index_sync.old_layout_computers() == []
