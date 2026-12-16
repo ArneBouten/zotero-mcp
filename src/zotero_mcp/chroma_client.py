@@ -833,8 +833,13 @@ class ChromaClient:
     def get_documents_metadata(self, item_keys: list[str]) -> dict[str, dict[str, Any]]:
         """:meth:`get_document_metadata` for many items, a few requests for all of them.
 
-        Items that are not indexed are left out, and so is everything that
-        could not be read, as the single lookup answers None for both.
+        Items that are not indexed are left out.
+
+        Raises:
+            IndexReadError: the index could not be read. As with the single
+                lookup, a partial answer would pass unread items off as not
+                indexed, and a whole-library scan would re-embed them into
+                the index that just failed.
         """
         found: dict[str, dict[str, Any]] = {}
         keys = list(dict.fromkeys(item_keys))
@@ -849,7 +854,10 @@ class ChromaClient:
                         for doc_id, meta in zip(result.get("ids") or [], result.get("metadatas") or []):
                             found.setdefault(doc_id.split("#", 1)[0], meta)
         except Exception as e:
-            logger.debug(f"Error reading document metadata: {e}")
+            raise IndexReadError(
+                f"The semantic search index could not be read ({e}). "
+                "Run `zotero-mcp db-check`."
+            ) from e
         return found
 
     def get_existing_ids(self, ids: list[str]) -> set[str]:

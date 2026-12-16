@@ -86,3 +86,24 @@ def test_a_failing_read_is_an_error_not_an_unindexed_item():
     client.collection.get = broken_get
     with pytest.raises(IndexReadError, match="db-check"):
         client.get_document_metadata("ABCD1234")
+
+
+def test_a_failing_bulk_read_is_an_error_not_unindexed_items():
+    """The bulk lookup a whole-library scan uses must fail as the single one does.
+
+    It used to log the error and answer with what it had read so far, so an
+    unreadable index looked like a library of unindexed items and the scan
+    re-embedded them into it.
+    """
+    import pytest
+
+    from zotero_mcp.chroma_client import IndexReadError
+
+    client = _client({"ABCD1234": {"item_key": "ABCD1234"}})
+
+    def broken_get(**kwargs):
+        raise RuntimeError("Failed to apply logs to the hnsw segment writer")
+
+    client.collection.get = broken_get
+    with pytest.raises(IndexReadError, match="db-check"):
+        client.get_documents_metadata(["ABCD1234", "EFGH5678"])
