@@ -1051,3 +1051,14 @@ def test_the_browser_download_follows_a_public_redirect(monkeypatch):
     }, monkeypatch)
     got = session.get_pdf("https://pub.org/a.pdf")
     assert got.is_pdf and got.url == "https://pub.org/b.pdf" and not got.error
+
+
+def test_the_attached_file_name_holds_no_path_from_an_institutional_author(tmp_path):
+    """A one-field creator ("OECD/IEA") is the first author, and named a folder that did not exist."""
+    item = ff.ItemInfo(key="K", item_type="report", title="World Energy Outlook",
+                       authors=["OECD/IEA"], year="2020")
+    name = ff._safe_filename(item)
+    assert name == "OECD IEA 2020 - World Energy Outlook.pdf"
+    (tmp_path / name).write_bytes(b"%PDF-")      # opens as one file in the folder
+    odd = ff.ItemInfo(key="K", item_type="dataset", title="x", authors=["..\\..\\Users: Public"], year="")
+    assert not set(ff._safe_filename(odd)) & set('\\/:*?"<>|')
