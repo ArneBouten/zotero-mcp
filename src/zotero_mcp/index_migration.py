@@ -121,8 +121,10 @@ def backup_index(persist_dir: Path, progress: Callable[[str], None] = print) -> 
 
     size = _folder_size(persist_dir)
     free = shutil.disk_usage(persist_dir.parent).free
-    # The copy, and room for the migration itself to grow the database.
-    need = int(size * 1.15) + 2 * 2**30
+    # The copy, and room for the migration itself to grow the database (it
+    # writes every passage again before it removes the old one: about 10% of
+    # the index on a 15 GB one).
+    need = int(size * 1.2) + min(2 * 2**30, size)
     if free < need:
         raise MigrationError(
             f"not enough free disk space to copy the index first: about {need / 2**30:.1f} GB is needed "
