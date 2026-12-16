@@ -35,6 +35,23 @@ skip_on_windows = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def fresh_pyzotero_http_choice():
+    """Forget which HTTP library pyzotero was found to use (``client._pyzotero_httpx`` is cached).
+
+    A test that stands in its own Zotero class makes the lookup find that
+    class's module; cached, the answer then held for every later test in the
+    same worker, and the local-client tests saw an ``httpx`` client where
+    pyzotero uses ``httpx2`` (seen on Windows, where the workers group tests
+    differently).
+    """
+    from zotero_mcp import client as _client
+
+    _client._pyzotero_httpx.cache_clear()
+    yield
+    _client._pyzotero_httpx.cache_clear()
+
+
 def pyzotero_http_module():
     """The HTTP library pyzotero builds its own client from.
 
