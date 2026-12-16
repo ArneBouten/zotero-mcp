@@ -143,7 +143,7 @@ def test_get_item_fulltext_with_a_question(monkeypatch):
         def get_item_by_key(self, key):
             return type("I", (), {"item_id": 1})()
 
-        def extract_fulltext_detailed(self, item_id):
+        def extract_fulltext_detailed(self, item_id, list_others=False):
             return FulltextExtraction(_paper(), "pdf", page_count=5, truncated=False)
 
     monkeypatch.setattr(zotero_utils, "is_local_mode", lambda: True)

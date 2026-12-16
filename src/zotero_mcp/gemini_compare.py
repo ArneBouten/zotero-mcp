@@ -132,7 +132,7 @@ def run(*, models: list[tuple[str, str]], limit: int = 30, seed: int = 1, keys: 
         from zotero_mcp import library
 
         backend = library.get_library_backend()
-    collection = search.chroma_client.collection
+    collection = search.chroma_client
     embedding_config = getattr(search.chroma_client, "embedding_config", None) or {}
 
     if asker is None:
@@ -164,13 +164,13 @@ def run(*, models: list[tuple[str, str]], limit: int = 30, seed: int = 1, keys: 
         chunks = relabel._chunks(collection, key)
         if not chunks or not any(c["meta"].get("page") is not None for c in chunks):
             return None
-        pdf = relabel._pdf_for(reader, key, str(chunks[0]["meta"].get("attachment_keys") or ""))
+        owner, pdf = relabel._owner_and_pdf(reader, key, chunks[0]["meta"])
         if not pdf:
             return None
         scan = st.read_pdf(pdf)
         if not scan:
             return None
-        fields = relabel._item_fields(reader, key)
+        fields = relabel._item_fields(reader, owner)
         item_type = fields.get("itemType") or chunks[0]["meta"].get("item_type", "")
         prompt = ma.pdf_prompt(pdf)
         sig = st.file_signature(pdf)

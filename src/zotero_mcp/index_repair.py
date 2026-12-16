@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 #: hnswlib persistent header: int version, then size_t/int fields in this order.
 _HEADER = struct.Struct("<i Q Q Q Q Q Q i I Q Q Q d Q")
@@ -375,6 +376,45 @@ def check_vector_index(chroma_dir: str | os.PathLike, collection: str = "zotero_
     return result
 
 
+def index_collections(chroma_dir: str | os.PathLike, collection: str = "zotero_library") -> list[str]:
+    """The collections of one index that exist in ``chroma_dir``: articles, then passages.
+
+    An index keeps its passages in ``<collection>_passages`` once migrated
+    (#826; the name ``chroma_client.passage_collection_name`` gives, repeated
+    here so a check never imports ChromaDB). Every one of them is checked and
+    rebuilt: a rebuild that copied the article collection alone would drop
+    every passage.
+    """
+    db = _open_ro(Path(chroma_dir) / "chroma.sqlite3")
+    try:
+        found = {row[0] for row in db.execute("select name from collections")}
+    finally:
+        db.close()
+    return [name for name in (collection, f"{collection}_passages") if name in found]
+
+
+def check_index(chroma_dir: str | os.PathLike, collection: str = "zotero_library") -> VectorIndexCheck:
+    """:func:`check_vector_index` over every collection of the index, as one result.
+
+    Counts are summed, untrusted ids joined; ``segment_dir`` is the article
+    collection's. ``pending`` is ChromaDB's one log, so the largest count per
+    operation is kept rather than a sum.
+    """
+    names = index_collections(chroma_dir, collection) or [collection]
+    checks = [check_vector_index(chroma_dir, name) for name in names]
+    combined = VectorIndexCheck(segment_dir=checks[0].segment_dir)
+    for check in checks:
+        combined.elements += check.elements
+        combined.ids_mapped += check.ids_mapped
+        combined.duplicate_labels += check.duplicate_labels
+        combined.missing_labels += check.missing_labels
+        combined.untrusted_ids |= check.untrusted_ids
+        combined.metadata_truncated = combined.metadata_truncated or check.metadata_truncated
+        for op, n in check.pending.items():
+            combined.pending[op] = max(combined.pending.get(op, 0), n)
+    return combined
+
+
 def rebuild_vector_index(
     chroma_dir: str | os.PathLike,
     work_dir: str | os.PathLike,
@@ -389,11 +429,13 @@ def rebuild_vector_index(
     ``chroma_dir`` is only read: it is first copied to ``work_dir/source``,
     whose pending deletes are dropped from the log (the metadata already
     reflects them, and replaying one that touches a damaged label is exactly
-    what fails). Every passage is then copied — id, vector, text, metadata —
+    what fails). Every record of every collection of the index (articles, and
+    passages once they have their own collection, see
+    :func:`index_collections`) is then copied — id, vector, text, metadata —
     into ``work_dir/chroma_db``, in random order (see below), except all
-    passages of ``skip_items`` and of any item whose vectors cannot be read.
-    Returns counts and the items left out; they are indexed again by the next
-    update.
+    records of ``skip_items`` and of any item whose vectors cannot be read,
+    in whichever collection. Returns counts and the items left out; they are
+    indexed again by the next update.
     """
     import chromadb
     from chromadb.config import Settings
@@ -406,21 +448,24 @@ def rebuild_vector_index(
         raise IndexRepairError(f"{work_dir} already holds a rebuild; remove it or pick another folder")
     if not (chroma_dir / "chroma.sqlite3").exists():
         raise IndexRepairError(f"No index at {chroma_dir}")
+    names = index_collections(chroma_dir, collection) or [collection]
     work_dir.mkdir(parents=True, exist_ok=True)
 
     started = time.monotonic()
     progress(f"Copying the index to {source} ...")
     shutil.copytree(chroma_dir, source)
 
+    dropped = 0
     db = sqlite3.connect(source / "chroma.sqlite3")
     try:
-        segment_id, _ = _vector_segment_dir(source, db, collection)
-        saved = db.execute("select seq_id from max_seq_id where segment_id = ?", (segment_id,)).fetchone()
-        saved_seq = int(saved[0]) if saved else 0
-        dropped = db.execute(
-            "delete from embeddings_queue where seq_id > ? and operation = ?",
-            (saved_seq, _DELETE_OP),
-        ).rowcount
+        for name in names:
+            segment_id, _ = _vector_segment_dir(source, db, name)
+            saved = db.execute("select seq_id from max_seq_id where segment_id = ?", (segment_id,)).fetchone()
+            saved_seq = int(saved[0]) if saved else 0
+            dropped += db.execute(
+                "delete from embeddings_queue where seq_id > ? and operation = ?",
+                (saved_seq, _DELETE_OP),
+            ).rowcount
         db.commit()
     finally:
         db.close()
@@ -431,52 +476,58 @@ def rebuild_vector_index(
     # interrupted save; give the copy a complete one first.
     db = sqlite3.connect(source / "chroma.sqlite3")
     try:
-        _, segment_dir = _vector_segment_dir(source, db, collection)
-        pickle_path = segment_dir / "index_metadata.pickle"
-        if pickle_path.exists():
-            meta = load_index_metadata(pickle_path)
-            if not meta.complete:
-                kept = restore_index_metadata(segment_dir, db, collection, meta)
-                progress(f"The id map was cut short; rebuilt it in the copy with {kept} ids.")
+        for name in names:
+            _, segment_dir = _vector_segment_dir(source, db, name)
+            pickle_path = segment_dir / "index_metadata.pickle"
+            if pickle_path.exists():
+                meta = load_index_metadata(pickle_path)
+                if not meta.complete:
+                    kept = restore_index_metadata(segment_dir, db, name, meta)
+                    progress(f"The id map of {name} was cut short; rebuilt it in the copy with {kept} ids.")
     finally:
         db.close()
 
     settings = Settings(anonymized_telemetry=False, allow_reset=False)
-    src = chromadb.PersistentClient(path=str(source), settings=settings).get_collection(collection)
+    src_client = chromadb.PersistentClient(path=str(source), settings=settings)
     dst_client = chromadb.PersistentClient(path=str(target), settings=settings)
-    # No embedding function: the collection's stored configuration names
-    # none, as in an index zotero-mcp created, so its own client opens it
-    # with whatever embedding model is configured. Graph parameters: see
-    # REBUILD_HNSW.
-    dst = dst_client.create_collection(
-        collection, embedding_function=None, configuration={"hnsw": dict(REBUILD_HNSW)}
-    )
-
-    all_ids: list[str] = []
-    offset = 0
-    while True:
-        page = src.get(include=[], limit=10000, offset=offset)["ids"]
-        if not page:
-            break
-        all_ids.extend(page)
-        offset += len(page)
-    progress(f"{len(all_ids)} passages in the index.")
-
     skip = set(skip_items or ())
+
+    plans: list[tuple[str, Any, Any, list[str], list[str]]] = []
+    all_ids: list[str] = []
+    for name in names:
+        src = src_client.get_collection(name)
+        # No embedding function: the collection's stored configuration names
+        # none, as in an index zotero-mcp created, so its own client opens it
+        # with whatever embedding model is configured. Graph parameters: see
+        # REBUILD_HNSW.
+        dst = dst_client.create_collection(
+            name, embedding_function=None, configuration={"hnsw": dict(REBUILD_HNSW)}
+        )
+        ids: list[str] = []
+        offset = 0
+        while True:
+            page = src.get(include=[], limit=10000, offset=offset)["ids"]
+            if not page:
+                break
+            ids.extend(page)
+            offset += len(page)
+        # Random insertion order. A paper's passages are near-duplicates of one
+        # another, and an HNSW graph built one paper at a time links each such
+        # cluster mostly to itself: searches that enter one cannot leave it. A
+        # rebuild that copied paper by paper returned 200 passages from two books
+        # for a query whose answer was in a third. Shuffled, the graph keeps the
+        # long-range links search needs.
+        order = [i for i in ids if _item_key(i) not in skip]
+        random.Random(seed).shuffle(order)
+        plans.append((name, src, dst, ids, order))
+        all_ids.extend(ids)
+    progress(f"{len(all_ids)} records in the index ({', '.join(names)}).")
     left_out = sorted({_item_key(i) for i in all_ids} & skip)
-    # Random insertion order. A paper's passages are near-duplicates of one
-    # another, and an HNSW graph built one paper at a time links each such
-    # cluster mostly to itself: searches that enter one cannot leave it. A
-    # rebuild that copied paper by paper returned 200 passages from two books
-    # for a query whose answer was in a third. Shuffled, the graph keeps the
-    # long-range links search needs.
-    order = [i for i in all_ids if _item_key(i) not in skip]
-    random.Random(seed).shuffle(order)
 
     copied = 0
     failed_ids: list[str] = []
 
-    def copy_ids(ids: list[str]) -> None:
+    def copy_ids(src: Any, dst: Any, ids: list[str]) -> None:
         nonlocal copied
         try:
             got = src.get(ids=ids, include=["embeddings", "documents", "metadatas"])
@@ -485,8 +536,8 @@ def rebuild_vector_index(
                 failed_ids.append(ids[0])
                 return
             mid = len(ids) // 2
-            copy_ids(ids[:mid])
-            copy_ids(ids[mid:])
+            copy_ids(src, dst, ids[:mid])
+            copy_ids(src, dst, ids[mid:])
             return
         if got["ids"]:
             dst.add(
@@ -497,33 +548,40 @@ def rebuild_vector_index(
             )
             copied += len(got["ids"])
 
-    for start in range(0, len(order), batch_size):
-        copy_ids(order[start:start + batch_size])
-        if (start // batch_size) % 10 == 0 or start + batch_size >= len(order):
-            progress(f"  {copied} of {len(order)} passages copied")
+    total = sum(len(order) for *_rest, order in plans)
+    for _name, src, dst, _ids, order in plans:
+        for start in range(0, len(order), batch_size):
+            copy_ids(src, dst, order[start:start + batch_size])
+            if (start // batch_size) % 10 == 0 or start + batch_size >= len(order):
+                progress(f"  {copied} of {total} records copied")
 
-    # An item with any unreadable passage is left out whole, so the next
-    # update re-indexes it completely rather than serving half of it.
+    # An item with any unreadable record is left out whole, in every
+    # collection, so the next update re-indexes it completely rather than
+    # serving half of it.
     failed_items = sorted({_item_key(i) for i in failed_ids})
     if failed_items:
-        partial = [i for i in order if _item_key(i) in set(failed_items) and i not in set(failed_ids)]
-        for start in range(0, len(partial), batch_size):
-            dst.delete(ids=partial[start:start + batch_size])
-        copied -= len(partial)
+        failed_set, failed_id_set = set(failed_items), set(failed_ids)
+        for _name, _src, dst, _ids, order in plans:
+            partial = [i for i in order if _item_key(i) in failed_set and i not in failed_id_set]
+            for start in range(0, len(partial), batch_size):
+                dst.delete(ids=partial[start:start + batch_size])
+            copied -= len(partial)
 
-    count = dst.count()
+    count = sum(dst.count() for _name, _src, dst, _ids, _order in plans)
     if count != copied:
-        raise IndexRepairError(f"The new index holds {count} passages, expected {copied}")
-    probe = dst.get(limit=1, include=["embeddings"])
-    if probe["ids"]:
-        dst.query(query_embeddings=[list(probe["embeddings"][0])], n_results=1, include=[])
+        raise IndexRepairError(f"The new index holds {count} records, expected {copied}")
+    for _name, _src, dst, _ids, _order in plans:
+        probe = dst.get(limit=1, include=["embeddings"])
+        if probe["ids"]:
+            dst.query(query_embeddings=[list(probe["embeddings"][0])], n_results=1, include=[])
 
     left_out = sorted(set(left_out) | set(failed_items))
     elapsed = time.monotonic() - started
-    progress(f"Done in {elapsed / 60:.1f} min: {copied} passages copied, {len(left_out)} item(s) left out.")
+    progress(f"Done in {elapsed / 60:.1f} min: {copied} records copied, {len(left_out)} item(s) left out.")
     return {
         "target": str(target),
         "source_copy": str(source),
+        "collections": names,
         "passages": len(all_ids),
         "copied": copied,
         "left_out_items": left_out,

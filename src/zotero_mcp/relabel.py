@@ -160,37 +160,78 @@ def _pdf_for(reader, key: str, attachment_keys: str = "") -> Path | None:
     return Path(pdfs[0]) if pdfs else None
 
 
-def _chunks(collection, key: str) -> list[dict]:
-    res = collection.get(where={"parent_item_key": key}, include=["metadatas", "documents"])
+def _passage_collections(index) -> list:
+    """The collections that may hold passages: a ChromaClient's (articles, then
+    passages once an index keeps them apart, #826), or one collection as given."""
+    collections = getattr(index, "collections", None)
+    if callable(collections) and hasattr(index, "collection"):
+        return list(collections())
+    collection = getattr(index, "collection", None)
+    return [collection] if collection is not None else [index]
+
+
+def _chunks(index, key: str) -> list[dict]:
+    """Every passage of one record key, in order.
+
+    A file's passages are keyed by its attachment key (#826); passages written
+    before that by their parent item, which is then the key. Either way the
+    passages carry the key as their own ``item_key``.
+    """
     from zotero_mcp.semantic_search import _passage_body
 
     rows = []
-    for cid, meta, doc in zip(res.get("ids") or [], res.get("metadatas") or [], res.get("documents") or []):
-        meta = meta or {}
-        rows.append({"id": cid, "meta": meta, "body": _passage_body(doc or "", meta)})
+    for collection in _passage_collections(index):
+        res = collection.get(where={"$and": [{"item_key": key}, {"chunk_index": {"$gte": 0}}]},
+                             include=["metadatas", "documents"])
+        for cid, meta, doc in zip(res.get("ids") or [], res.get("metadatas") or [], res.get("documents") or []):
+            meta = meta or {}
+            rows.append({"id": cid, "meta": meta, "body": _passage_body(doc or "", meta)})
     rows.sort(key=lambda r: int(r["meta"].get("chunk_index", 0)))
     return rows
 
 
-def items_to_label(collection, force: bool = False, retry_gemini: bool = False) -> list[str]:
-    """Parent keys whose first passage carries no current structure labels (or, with
-    ``retry_gemini``, labels made by the rules because Gemini failed)."""
+def items_to_label(index, force: bool = False, retry_gemini: bool = False) -> list[str]:
+    """Record keys whose first passage carries no current structure labels (or, with
+    ``retry_gemini``, labels made by the rules because Gemini failed).
+
+    A file's key for passages written per file (#826), the parent's for older ones.
+    """
     keys = []
     seen = set()
-    ids = sorted(collection.get(include=[]).get("ids") or [])
-    first = [i for i in ids if i.endswith("#0")]
-    for start in range(0, len(first), 2000):
-        res = collection.get(ids=first[start:start + 2000], include=["metadatas"])
-        for cid, meta in zip(res.get("ids") or [], res.get("metadatas") or []):
-            key = cid.split("#", 1)[0]
-            if key in seen:
-                continue
-            seen.add(key)
-            meta = meta or {}
-            if force or int(meta.get("structure_v") or 0) < st.STRUCTURE_VERSION \
-                    or (retry_gemini and meta.get("structure_gemini") == "failed"):
-                keys.append(key)
+    for collection in _passage_collections(index):
+        ids = sorted(collection.get(include=[]).get("ids") or [])
+        first = [i for i in ids if i.endswith("#0")]
+        for start in range(0, len(first), 2000):
+            res = collection.get(ids=first[start:start + 2000], include=["metadatas"])
+            for cid, meta in zip(res.get("ids") or [], res.get("metadatas") or []):
+                key = cid.split("#", 1)[0]
+                if key in seen:
+                    continue
+                seen.add(key)
+                meta = meta or {}
+                if force or int(meta.get("structure_v") or 0) < st.STRUCTURE_VERSION \
+                        or (retry_gemini and meta.get("structure_gemini") == "failed"):
+                    keys.append(key)
     return keys
+
+
+def _owner_and_pdf(reader, key: str, meta: dict) -> tuple[str, Path | None]:
+    """``(item whose fields describe the passages, the PDF they were cut from)``.
+
+    A file's passages (#826) name their parent in ``parent_hint`` ("" for a
+    standalone file) and were cut from the attachment ``key`` itself. Older
+    passages are keyed by their parent and name the indexed file in
+    ``attachment_keys``.
+    """
+    if "parent_hint" in meta and "title" not in meta:
+        owner = meta.get("parent_hint") or key
+        try:
+            path = reader.resolve_attachment_file(key)
+        except Exception:
+            path = None
+        pdf = Path(path) if path and str(path).lower().endswith(".pdf") else None
+        return owner, pdf
+    return key, _pdf_for(reader, key, str(meta.get("attachment_keys") or ""))
 
 
 def run(*, keys: list[str] | None = None, limit: int | None = None, config_path: str | None = None,
@@ -205,7 +246,7 @@ def run(*, keys: list[str] | None = None, limit: int | None = None, config_path:
         from zotero_mcp.local_db import get_serial_reader
 
         reader = get_serial_reader()
-    collection = search.chroma_client.collection
+    collection = search.chroma_client
     cfg = structure_config(config_path)
     use_gemini = cfg.get("gemini", False) if gemini is None else gemini
     model = cfg.get("gemini_model") or DEFAULT_MODEL
@@ -238,13 +279,13 @@ def run(*, keys: list[str] | None = None, limit: int | None = None, config_path:
         chunks = _chunks(collection, key)
         if not chunks:
             return {"key": key, "skip": "not indexed"}
-        fields = _item_fields(reader, key) if reader else {}
+        owner, pdf = _owner_and_pdf(reader, key, chunks[0]["meta"]) if reader is not None else (key, None)
+        fields = _item_fields(reader, owner) if reader else {}
         item_type = fields.get("itemType") or chunks[0]["meta"].get("item_type", "")
         has_pages = any(c["meta"].get("page") is not None for c in chunks)
         structure = None
-        pdf = None
-        if has_pages and reader is not None:
-            pdf = _pdf_for(reader, key, str(chunks[0]["meta"].get("attachment_keys") or ""))
+        if not has_pages:
+            pdf = None
         unreadable = False
         if pdf:
             scan = st.read_pdf(pdf)

@@ -279,3 +279,47 @@ def test_rebuild_keeps_clustered_passages_findable(tmp_path):
     # Built paper by paper with ChromaDB's defaults, data like this gave
     # min 0.00 over repeated runs (scripts in the PR description).
     assert min(recalls) >= 0.9, recalls
+
+
+def test_check_and_rebuild_cover_the_passage_collection(tmp_path):
+    """A migrated index keeps passages in their own collection (#826): both are checked and copied."""
+    from chromadb.config import Settings
+
+    from zotero_mcp.index_repair import check_index, index_collections
+
+    path = tmp_path / "chroma_db"
+    client = chromadb.PersistentClient(path=str(path))
+    articles = client.create_collection(COLLECTION, embedding_function=None)
+    passages = client.create_collection(f"{COLLECTION}_passages", embedding_function=None)
+    rng = random.Random(3)
+    # Over ChromaDB's 1000-change threshold, so both collections are saved to disk.
+    article_ids = [f"A{i:04d}" for i in range(1100)]
+    passage_ids = [f"A{i:04d}#{c}" for i in range(1100) for c in range(2)]
+    for col, ids in ((articles, article_ids), (passages, passage_ids)):
+        for start in range(0, len(ids), 200):
+            batch = ids[start:start + 200]
+            col.add(
+                ids=batch,
+                embeddings=[[rng.random() for _ in range(DIM)] for _ in batch],
+                documents=[f"text of {i}" for i in batch],
+                metadatas=[{"item_key": i.split("#")[0]} for i in batch],
+            )
+    assert index_collections(path) == [COLLECTION, f"{COLLECTION}_passages"]
+    assert check_index(path).healthy
+
+    passage_segment = check_vector_index(path, f"{COLLECTION}_passages").segment_dir
+    _duplicate_label(passage_segment, 10, 11)
+    check = check_index(path)
+    assert not check.healthy
+    bad = check.untrusted_items
+
+    result = rebuild_vector_index(path, tmp_path / "work", skip_items=bad, progress=lambda m: None)
+
+    assert result["collections"] == [COLLECTION, f"{COLLECTION}_passages"]
+    assert check_index(result["target"]).healthy
+    rebuilt = chromadb.PersistentClient(
+        path=result["target"], settings=Settings(anonymized_telemetry=False, allow_reset=False)
+    )
+    # A damaged item is left out of both collections, so the next update indexes it whole.
+    assert rebuilt.get_collection(COLLECTION).count() == len(article_ids) - len(bad)
+    assert rebuilt.get_collection(f"{COLLECTION}_passages").count() == 2 * (1100 - len(bad))

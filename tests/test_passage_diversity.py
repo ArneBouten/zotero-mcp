@@ -69,6 +69,15 @@ def test_item_level_ids_without_passage_suffix():
 # --- search(): crowding --------------------------------------------------------
 
 
+def _each_key_its_own_item(wanted, memo=None):
+    """Live lookups (#826) stand-in: every hit is its own, untrashed owner."""
+    items = {
+        (library, key): {"key": key, "data": {"key": key, "itemType": "journalArticle"}}
+        for library, keys in wanted.items() for key in keys
+    }
+    return items, {}
+
+
 class _CrowdedChroma:
     """One long book owns the first 60 hits; four papers follow."""
 
@@ -76,6 +85,7 @@ class _CrowdedChroma:
 
     def __init__(self):
         self.n_results = None
+        self.calls = []
         ids = [f"BOOK#{i}" for i in range(60)]
         for key in ("P1", "P2", "P3", "P4"):
             ids += [f"{key}#{i}" for i in range(3)]
@@ -83,6 +93,7 @@ class _CrowdedChroma:
 
     def search(self, query_texts=None, n_results=10, where=None, where_document=None):
         self.n_results = n_results
+        self.calls.append(n_results)
         ids = self._ids[:n_results]
         return {
             "ids": [ids],
@@ -98,7 +109,7 @@ def _search(monkeypatch, chunking=None, reranker=None, multiplier=5):
     s._chunking_config = {"enabled": True, **(chunking or {})}
     s._reranker_config = {"enabled": reranker is not None, "candidate_multiplier": multiplier}
     s._reranker = reranker
-    s._attach_zotero_items = lambda enriched: None
+    s._resolve_items = _each_key_its_own_item
     return s
 
 
@@ -153,11 +164,13 @@ def test_reranker_sees_few_passages_per_item_from_many_items(monkeypatch):
     assert out["rerank"]["applied"] is True
 
 
-def test_item_level_index_keeps_historical_fetch(monkeypatch):
+def test_item_level_index_does_not_use_the_passage_pool(monkeypatch):
+    """An article-level search asks for two records per wanted result, as upstream 0.18
+    does (an item's record and its file's record collapse into one result), not a pool."""
     monkeypatch.setattr(semantic_search, "get_zotero_client", lambda: object())
     s = semantic_search.ZoteroSemanticSearch(chroma_client=_CrowdedChroma())
     s._chunking_config = {"enabled": False}
     s._reranker_config = {"enabled": False}
-    s._attach_zotero_items = lambda enriched: None
+    s._resolve_items = _each_key_its_own_item
     s.search("q", limit=7)
-    assert s.chroma_client.n_results == 7
+    assert s.chroma_client.calls[0] == 14

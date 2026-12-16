@@ -33,8 +33,9 @@ zotero-mcp setup --semantic-config-only
 
 For instruction-tuned models such as Qwen3-Embedding, set an optional
 `query_instruction` under `semantic_search.embedding_config`. This works with
-`embedding_model: "ollama"` and HuggingFace models (`"qwen"` or a HuggingFace
-model name):
+`embedding_model: "ollama"`, HuggingFace models (`"qwen"` or a HuggingFace
+model name) and `"openai"`, including OpenAI-compatible servers such as LM
+Studio, vLLM or llama-server reached through `base_url`:
 
 ```json
 {
@@ -48,6 +49,25 @@ model name):
 }
 ```
 
+The same key with an instruction-tuned model behind an OpenAI-compatible server:
+
+```json
+{
+  "semantic_search": {
+    "embedding_model": "openai",
+    "embedding_config": {
+      "model_name": "text-embedding-qwen3-embedding-0.6b",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "api_key": "lm-studio",
+      "query_instruction": "Given a research question or topic, retrieve relevant passages from scientific papers"
+    }
+  }
+}
+```
+
+Leave it unset for models that are not instruction-tuned, such as OpenAI's
+`text-embedding-3-*`.
+
 Queries become `Instruct: <instruction>\nQuery: <query>`. Document text is
 unchanged, so changing only this setting does not require re-indexing. Omit it,
 set it to `null`, or use an empty/whitespace-only string to keep plain queries.
@@ -55,6 +75,42 @@ The setting is saved with the embedding function's configuration and restored
 when the collection is reopened. Instructions are per embedding-function
 instance, even when HuggingFace instances share the same loaded model. No
 instruction is selected automatically; choose one appropriate for your model.
+
+### Any OpenAI-compatible local server
+
+A local server that speaks the OpenAI API, such as LM Studio, llama-server or
+Rapid-MLX, can provide the embeddings, and one that also serves a rerank
+endpoint (`{model, query, documents, top_n}` in, `{index, relevance_score}`
+records out) can do the re-ranking. With an embedding model and a reranker
+model loaded and the server on port 8080:
+
+```json
+{
+  "semantic_search": {
+    "embedding_model": "openai",
+    "embedding_config": {
+      "model_name": "<embedding model name>",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "api_key": "local"
+    },
+    "reranker": {
+      "enabled": true,
+      "provider": "local",
+      "model": "<reranker model name>",
+      "base_url": "http://127.0.0.1:8080/v1/rerank",
+      "api_key_env": "LOCAL_RERANK_KEY"
+    }
+  }
+}
+```
+
+Both clients need a non-empty key even when the server checks none: the
+embedding key goes in `api_key`, and the reranker reads its key from the
+environment variable named in `api_key_env`, so set it where Zotero MCP runs
+(`export LOCAL_RERANK_KEY=local`). The embedding `base_url` is the API root
+(`/embeddings` is appended); the reranker's `base_url` is the full endpoint.
+`provider` here is only the label search results show. Rebuild the index with
+`zotero-mcp update-db --force-rebuild` after switching embedding models.
 
 ### Ollama
 
@@ -195,6 +251,10 @@ On Windows the path must be ASCII-only. If your user folder name has other chara
 
 `zotero-mcp setup` keeps this setting. Moving it starts an empty index unless you move the old `chroma_db` folder there too.
 
+### Going back to 0.17
+
+Once 0.18 has written records in the item-keyed shape, do not open that index with 0.17.1 or earlier. They do not recognise the new records (they carry no `has_fulltext`), so the next `update-db` extracts those items' files again and embeds them in the old shape, which you pay for again, and the index ends up mixed. 0.17.1 does not refuse a newer index and does not warn. If you may want to go back, copy the `chroma_db` folder before you first run 0.18 against it and restore the copy when you downgrade; an index that 0.18 has not yet changed (no `update-db` run since upgrading) is still a 0.17 index.
+
 ## Passage indexing
 
 By default each item is one vector: its metadata, abstract and as much full
@@ -223,7 +283,7 @@ Back matter — and search results show it first in the **Location** line. A hit
 in someone's Introduction is a citation of a finding; a hit in their Results is
 the finding.
 
-The label is ordinary chunk metadata, so it can be filtered on:
+The label is stored with the passage, so it can be filtered on (see [Filters](#filters) for the fields that are not):
 
 ```python
 zotero_semantic_search(query="...", filters={"section": {"$ne": "Introduction"}})
@@ -247,12 +307,15 @@ Two consequences:
 
 ### Study context in passages
 
-Passage 0 of an item opens with its title, authors and abstract; every later
-passage is a bare window of the document. With `"context_header": true` under
-`chunking`, each later passage is embedded with a short header naming its
-study — title, year, authors and the first 500 characters of the abstract —
-so a sentence from the middle of a paper is matched as part of that paper
-rather than as an anonymous fragment.
+Since 0.18 every passage is cut from a file's text alone, so each one is a
+bare window of the document. With `"context_header": true` under `chunking`,
+each passage of a file is embedded with a short header naming the study it
+belongs to (the file's parent item) — title, year, authors and the first 500
+characters of the abstract — so a sentence from the middle of a paper is
+matched as part of that paper rather than as an anonymous fragment. A
+standalone file has no parent and gets no header. (Indexes from 0.17 put the
+header on every passage but the first, which opened with the item's own
+fields; those passages keep working as they are.)
 
 The header is used for embedding and re-ranking only; results show the
 passage itself. It is off by default: it costs about 130 tokens per passage,
@@ -273,6 +336,28 @@ one book.
 |---|---|---|
 | `search_pool` | `200` | Passages retrieved per search before thinning. Raised automatically to 20 × `limit`, capped at 1000. |
 | `max_passages_per_item` | `2` | Passages of one paper that may compete. More than one lets a re-ranker pick the passage that answers the query rather than the one nearest in embedding space. |
+
+## Filters
+
+`zotero_semantic_search` and `zotero-cli search --mode semantic --filters` take a ChromaDB-style `where` dict. Two kinds of field can appear in it.
+
+Stored in the index and filtered by ChromaDB: `group_id`, `section`, `page`, `chunk_index`, `n_chunks`, `char_start`, `char_end`.
+
+Read from Zotero when the search runs: `item_type`, `item_key`, `title`, `doi`, `citation_key`, `publication`, `tags`, `has_fulltext`, `date`, `date_added`, `creators` and `url`. These are evaluated against the current data of the result's parent item (the item itself when it has none), not against anything copied into the index, so an edit in Zotero applies to the next search without re-indexing. `item_key` is the parent's key. `tags` is a membership test: `{"tags": "to-read"}` matches items that have that tag among others, `{"tags": {"$in": ["a", "b"]}}` matches items with either, and `$ne` and `$nin` match items without it. `has_fulltext` is true when the index holds text from one of the item's files (a file's record or passages, or a record from an earlier version built with full text), whether or not that file was among the closest records of this search; the index is read once per round of the search for the items found, and only when the filter uses `has_fulltext`.
+
+`date`, `date_added`, `creators` and `url` compare as the strings 0.17 stored: `date` is Zotero's date text as the item shows it (`March 2011`, `2011-03-05`; it is not normalised, so a range such as `$gte` is only meaningful when you write dates the same way), `date_added` is the ISO 8601 UTC timestamp (`2024-03-05T10:00:00Z`, so `{"date_added": {"$gte": "2024-01-01"}}` works), `creators` is one string, `Last, First; Last, First` (`Name` for a single-field creator, `No authors listed` for none), compared whole and not searched for a name inside, and `url` is the item's URL field. An item that has no value reads as an empty string.
+
+```python
+zotero_semantic_search(query="...", filters={"item_type": "journalArticle", "tags": "to-read"})
+```
+
+Several fields in one dict must all match. A condition that mixes stored and Zotero fields under `$or` is evaluated against Zotero as a whole. Records written by earlier versions still carry copies of some of these fields; they are not consulted.
+
+How a filter on these fields is applied depends on the mode. In local mode zotero.sqlite names the matching items and ChromaDB only returns their records. In web mode, a filter made of `item_type`, `tags` and `item_key` conditions (equal to, or in a list, joined by AND; a tag with a space in it is not sent) is sent to the Zotero API in one keys-only request per library, and ChromaDB returns only records of the matching items or of attachments whose `parent_hint` names one; the hint is the attachment's parent when it was indexed, used only for this, so an attachment moved since then can be missed by a filtered search until its record is next rewritten, but a hit is always resolved and checked against Zotero before it is shown. Up to four libraries are asked at a time. Any other filter, an index with records from before the hint (`update-db` or `migrate-index` sets it without embedding anything), or a failed request searches first and filters the hits after, asking again for more candidates, in three rounds in total (the first search and up to two more).
+
+In local mode this differs from 0.17 in what filters can match, because 0.17 stored the fields it read from zotero.sqlite incompletely. It stored blank `doi`, `publication` and `tags`, so a filter on one of them matched nothing useful; they now work. `has_fulltext: false` matched nothing in 0.17 (the field was set only to `true` or `"failed"`); it now matches items with no indexed text.
+
+Results show the parent item. When the hit was in one of several files, or in a standalone attachment, the Location line starts with `Attachment:` and the file's name.
 
 ## Re-ranking
 

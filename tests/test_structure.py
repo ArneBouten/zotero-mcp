@@ -187,7 +187,9 @@ class FakeCollection:
     def get(self, ids=None, where=None, include=None):
         keys = ids if ids is not None else list(self.rows)
         if where:
-            keys = [k for k in keys if self.rows[k][0].get("parent_item_key") == where["parent_item_key"]]
+            # The passages of one record key: {"$and": [{"item_key": K}, {"chunk_index": {"$gte": 0}}]}.
+            key = where["$and"][0]["item_key"]
+            keys = [k for k in keys if self.rows[k][0].get("item_key") == key and "chunk_index" in self.rows[k][0]]
         keys = [k for k in keys if k in self.rows]
         return {"ids": keys, "metadatas": [self.rows[k][0] for k in keys], "documents": [self.rows[k][1] for k in keys]}
 
@@ -214,9 +216,14 @@ class FakeSearch:
 class FakeReader:
     def __init__(self, path):
         self.path = path
+        self.resolved = []
 
     def get_attachment_paths(self, key):
         return [{"resolved_path": self.path, "exists": True}]
+
+    def resolve_attachment_file(self, key):
+        self.resolved.append(key)
+        return self.path
 
     def _get_connection(self):
         raise RuntimeError("no database in tests")
@@ -239,7 +246,7 @@ def test_relabel_updates_metadata_only_and_skips_done_items(tmp_path, monkeypatc
     doc.save(pdf)
     rows, start = {}, 0
     for i, t in enumerate(texts):
-        rows[f"K#{i}"] = ({"parent_item_key": "K", "chunk_index": i, "page": i + 1, "char_start": start,
+        rows[f"K#{i}"] = ({"item_key": "K", "parent_item_key": "K", "chunk_index": i, "page": i + 1, "char_start": start,
                           "char_end": start + len(t), "item_type": "journalArticle"}, t)
         start += len(t) + 1
     search = FakeSearch(rows)
@@ -251,6 +258,37 @@ def test_relabel_updates_metadata_only_and_skips_done_items(tmp_path, monkeypatc
     # A second run finds nothing to do.
     out = relabel.run(search=search, reader=FakeReader(pdf), gemini=False, log=lambda m: None, workers=1)
     assert out["totals"].get("items", 0) == 0
+
+
+def test_relabel_labels_a_files_passages_keyed_by_its_attachment(tmp_path, monkeypatch):
+    """Since #826 a file's passages are keyed by the attachment and name the parent in parent_hint."""
+    pymupdf = pytest.importorskip("pymupdf")
+    from zotero_mcp import relabel
+
+    monkeypatch.setattr(relabel, "structure_dir", lambda: tmp_path / "structure")
+    doc = pymupdf.open()
+    texts = ["Introduction Children play outside every day.", "Methods Forty children took part in the study.",
+             "Results The children played more on the new playground."]
+    for t in texts:
+        doc.new_page().insert_text((72, 100), t, fontsize=10)
+    doc.set_toc([[1, "Introduction", 1], [1, "Methods", 2], [1, "Results", 3]])
+    pdf = tmp_path / "a.pdf"
+    doc.save(pdf)
+    rows, start = {"ATT1": ({"item_key": "ATT1", "file_stamp": "1:1", "parent_hint": "K"}, "whole text")}, 0
+    for i, t in enumerate(texts):
+        rows[f"ATT1#{i}"] = ({"item_key": "ATT1", "parent_hint": "K", "chunk_index": i, "page": i + 1,
+                              "char_start": start, "char_end": start + len(t)}, t)
+        start += len(t) + 1
+    search = FakeSearch(rows)
+    reader = FakeReader(pdf)
+
+    assert relabel.items_to_label(search.chroma_client) == ["ATT1"]
+    out = relabel.run(search=search, reader=reader, gemini=False, log=lambda m: None, workers=1)
+
+    assert out["totals"]["items"] == 1
+    assert reader.resolved == ["ATT1"], "the file is the attachment itself"
+    assert [rows[f"ATT1#{i}"][0].get("section") for i in range(3)] == ["Introduction", "Methods", "Results"]
+    assert "section" not in search.chroma_client.collection.rows["ATT1"][0], "the attachment record is untouched"
 
 
 def test_the_child_process_survives_a_windows_console_encoding(tmp_path, monkeypatch):
@@ -490,7 +528,7 @@ def test_gemini_failures_stop_the_run_asking_and_are_retried_next_time(tmp_path,
         doc.save(pdf)
         start = 0
         for i, t in enumerate(texts):
-            rows[f"K{n}#{i}"] = ({"parent_item_key": f"K{n}", "chunk_index": i, "page": i + 1, "char_start": start,
+            rows[f"K{n}#{i}"] = ({"item_key": f"K{n}", "parent_item_key": f"K{n}", "chunk_index": i, "page": i + 1, "char_start": start,
                                   "char_end": start + len(t), "item_type": "journalArticle"}, t)
             start += len(t) + 1
         pdfs[f"K{n}"] = pdf
@@ -579,7 +617,7 @@ def test_two_models_are_compared_on_headings_and_pdf_reading(tmp_path, monkeypat
     doc.save(pdf)
     rows, start = {}, 0
     for i, t in enumerate(texts):
-        rows[f"K#{i}"] = ({"parent_item_key": "K", "chunk_index": i, "page": i + 1, "char_start": start,
+        rows[f"K#{i}"] = ({"item_key": "K", "parent_item_key": "K", "chunk_index": i, "page": i + 1, "char_start": start,
                           "char_end": start + len(t), "item_type": "journalArticle"}, t)
         start += len(t) + 1
 

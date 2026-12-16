@@ -176,7 +176,7 @@ def test_unparseable_fallback_is_cached_too(files, tmp_path):
         "ATT1",
         empty.stat().st_mtime_ns,
         empty.stat().st_size,
-        profile=reader._cache_profile(),
+        profile=reader._cache_profile(empty),
         config_path=cfg,
     )
     assert hit == ("ocr text", "zotero-cache")
@@ -212,6 +212,9 @@ class DeadPool:
 
     def __exit__(self, *exc_info):
         return False
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        pass
 
     def submit(self, fn, *args):
         future = Future()
@@ -359,6 +362,59 @@ def test_stalled_pool_falls_back_to_in_process_extraction(files, monkeypatch):
     assert pools and pools[0].terminated
 
 
+def _targets(files):
+    return [
+        local_db.ExtractionTarget(
+            key=f"ATT{i}", path=f, content_type="text/plain", category="other",
+            file_stamp=f"1:{f.stat().st_size}", size=f.stat().st_size,
+        )
+        for i, f in enumerate(files, start=1)
+    ]
+
+
+def test_stalled_pool_falls_back_for_file_targets(files, monkeypatch):
+    """The per-file path the item-keyed scan uses (#826) has the same stall fallback."""
+    healthy = dict(FakeReader(files, workers=1).extract_targets(_targets(files)))
+
+    pools = []
+
+    class Pool(StalledPool):
+        complete_first = 2
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            pools.append(self)
+
+    monkeypatch.setattr(local_db, "ProcessPoolExecutor", Pool)
+    reader = FakeReader(files, workers=4)
+    reader.extraction_stall_timeout = 0.2
+    got = dict(reader.extract_targets(_targets(files)))
+
+    assert got == healthy
+    assert len(got) == len(files)
+    assert pools and pools[0].terminated
+
+
+def test_pool_workers_get_the_ocr_settings(files, monkeypatch):
+    """OCR (this fork) reaches the pool workers of the per-file path too."""
+    seen = []
+
+    class Pool(StalledPool):
+        complete_first = 10**6
+
+        def submit(self, fn, *args):
+            seen.append(args[-1])
+            return super().submit(fn, *args)
+
+    monkeypatch.setattr(local_db, "ProcessPoolExecutor", Pool)
+    reader = FakeReader(files[:3], workers=2)
+    from zotero_mcp import ocr
+
+    reader.ocr_settings = ocr.OcrSettings(tessdata="/fake/tessdata")
+    dict(reader.extract_targets(_targets(files[:3])))
+    assert seen and all(s is reader.ocr_settings for s in seen)
+
+
 def test_stall_timeout_comes_from_env_or_default(monkeypatch, files):
     reader = FakeReader(files)
     monkeypatch.delenv("ZOTERO_EXTRACTION_STALL_TIMEOUT", raising=False)
@@ -408,3 +464,49 @@ class TestExtractionWorkerResolution:
         monkeypatch.setattr(_runtime, "in_server_process", False)
         _runtime.mark_server_process()
         assert _runtime.in_server_process is True
+def test_a_stuck_worker_cannot_hang_the_pool_shutdown(files, monkeypatch):
+    """An exception mid-run (a timeout, Ctrl-C) kills the workers instead of joining them."""
+    import time
+
+    killed = []
+
+    class StuckProc:
+        def kill(self):
+            killed.append(True)
+
+    class StuckPool(DeadPool):
+        _processes = {1: StuckProc(), 2: StuckProc()}
+        shut = None
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            StuckPool.shut = (wait, cancel_futures)
+
+        def submit(self, fn, *args):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(local_db, "ProcessPoolExecutor", StuckPool)
+    items = [(i, f"KEY{i}") for i in range(1, len(files) + 1)]
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        list(FakeReader(files, workers=3).extract_fulltext_for_items(items))
+    assert time.monotonic() - start < 5
+    assert StuckPool.shut == (False, True)
+    assert len(killed) == 2
+
+
+def test_the_pool_never_forks_a_threaded_parent():
+    assert local_db._pool_context() is None or local_db._pool_context().get_start_method() != "fork"
+
+
+def test_the_pool_uses_the_platform_default_without_forkserver(monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+    assert local_db._pool_context() is None
+
+
+def test_the_pool_uses_the_platform_default_when_frozen(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert local_db._pool_context() is None

@@ -749,20 +749,25 @@ def _update_item_with_version_retry(write_zot, item_key, mutate_fn, ctx=None):
     raise last_error
 
 
-def ensure_collection_membership(write_zot, item_key: str, coll_keys: list[str], ctx=None) -> list[str]:
+def ensure_collection_membership(
+    write_zot, item_key: str, coll_keys: list[str], ctx=None, *, stop_on_rate_limit: bool = False
+) -> list[str]:
     """Force *item_key* into each collection in *coll_keys*; return keys we couldn't file.
 
     Setting ``item["collections"]`` on ``create_items`` is supposed to atomically
     file the new item, but reports show it intermittently no-ops — the item
     lands in My Library root despite the request (#235). This is the
     deterministic backstop: read the item back, diff against the requested
-    set, and ``addto_collection`` for any that didn't take.
+    set, and ``addto_collection`` for any that didn't take. With
+    ``stop_on_rate_limit``, propagate throttling to the caller's batch loop.
     """
     if not coll_keys:
         return []
     try:
         item = write_zot.item(item_key)
     except Exception as e:
+        if stop_on_rate_limit and isinstance(e, TooManyRequestsError | TooManyRetriesError):
+            raise
         if ctx is not None:
             ctx.warning(f"Could not re-fetch item {item_key} to verify collection membership: {e}")
         return list(coll_keys)
@@ -779,6 +784,8 @@ def ensure_collection_membership(write_zot, item_key: str, coll_keys: list[str],
             actual.add(coll_key)
             stale = True
         except Exception as e:
+            if stop_on_rate_limit and isinstance(e, TooManyRequestsError | TooManyRetriesError):
+                raise
             failed.append(coll_key)
             if ctx is not None:
                 ctx.warning(f"Could not file {item_key} in collection {coll_key}: {e}")
@@ -1340,6 +1347,35 @@ def _create_collection_path(write_zot, paths, spec, ctx=None) -> str:
             ctx.info(f"Created collection '{'/'.join(paths[new_key])}' ({new_key})")
         parent_key = new_key
     return parent_key
+
+
+def fulltext_hit_parents(zot, query: str, item_type: str, tag, limit: int, exclude: set[str]) -> list[dict]:
+    """The parent items of the attachments whose indexed full text matches ``query``.
+
+    Zotero answers an ``everything`` search with the attachment whose text
+    matched, not with its parent item (the Web API and the local API alike),
+    so a search that excludes attachments -- the default ``-attachment`` --
+    drops every full-text hit. This asks for the matching attachments and
+    returns their parents, filtered by the caller's ``item_type`` and ``tag``,
+    in the order of the hits. Parents whose key is in ``exclude`` (already
+    found by the caller) are skipped.
+    """
+    zot.add_parameters(q=query, qmode="everything", itemType="attachment", limit=limit)
+    hits = zot.items() or []
+    parent_keys = list(dict.fromkeys(
+        parent for hit in hits
+        if (parent := hit.get("data", {}).get("parentItem")) and parent not in exclude
+    ))[:50]  # the APIs' itemKey cap
+    if not parent_keys:
+        return []
+    params: dict = {"itemKey": ",".join(parent_keys), "limit": len(parent_keys)}
+    if item_type:
+        params["itemType"] = item_type
+    if tag:
+        params["tag"] = tag
+    zot.add_parameters(**params)
+    by_key = {item.get("key"): item for item in zot.items() or []}
+    return [by_key[key] for key in parent_keys if key in by_key]
 
 
 def _title_search_query(title):
@@ -2740,6 +2776,12 @@ def _format_bbt_result(bbt_item: dict, citekey: str) -> str:
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate at ~4 characters per token."""
     return len(text) // 4
+
+
+def _format_hint(ctx: object, hint: str, *, cli: str | None = None) -> str:
+    """Let the CLI choose wording for advice that the tool generated."""
+    formatter = getattr(type(ctx), "format_hint", None)
+    return formatter(ctx, hint, cli=cli) if formatter is not None else hint
 
 
 def _prepend_size_warning(text: str, suggestions: str = "") -> str:

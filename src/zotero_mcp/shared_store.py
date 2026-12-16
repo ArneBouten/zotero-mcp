@@ -84,26 +84,33 @@ def export_embeddings(client, store: es.EmbeddingStore, log: Callable[[str], Non
     """Copy the local index's embeddings into the store. No API calls."""
     ef = client.embedding_function
     prepare = getattr(ef, "_prepare_document", lambda t: t)
-    collection = client.collection
-    total = collection.count()
+    collections = _collections(client)
+    total = sum(collection.count() for collection in collections)
     added = seen = 0
     store.refresh(force=True)
-    offset = 0
-    while offset < total:
-        got = collection.get(limit=batch, offset=offset, include=["documents", "embeddings"])
-        docs = got.get("documents") or []
-        vecs = got.get("embeddings")
-        if vecs is None:
-            vecs = []
-        if not len(docs):
-            break
-        pairs = [(prepare(d), v) for d, v in zip(docs, vecs) if d is not None and v is not None]
-        added += store.put_many(pairs, path=store.export_file())
-        seen += len(docs)
-        offset += len(docs)
-        if seen % 20000 < batch or offset >= total:
-            log(f"  {seen}/{total} passages read, {added} added to the store")
+    for collection in collections:
+        offset, count = 0, collection.count()
+        while offset < count:
+            got = collection.get(limit=batch, offset=offset, include=["documents", "embeddings"])
+            docs = got.get("documents") or []
+            vecs = got.get("embeddings")
+            if vecs is None:
+                vecs = []
+            if not len(docs):
+                break
+            pairs = [(prepare(d), v) for d, v in zip(docs, vecs) if d is not None and v is not None]
+            added += store.put_many(pairs, path=store.export_file())
+            seen += len(docs)
+            offset += len(docs)
+            if seen % 20000 < batch or seen >= total:
+                log(f"  {seen}/{total} passages read, {added} added to the store")
     return {"passages": seen, "added": added}
+
+
+def _collections(client) -> list:
+    """The index's collections: articles, and passages once an index keeps them apart (#826)."""
+    collections = getattr(client, "collections", None)
+    return list(collections()) if callable(collections) else [client.collection]
 
 
 def pack(log: Callable[[str], None] = print) -> dict:
@@ -196,21 +203,22 @@ def status(config_path: str, coverage: bool = False, log: Callable[[str], None] 
         if coverage:
             prepare = getattr(client.embedding_function, "_prepare_document", lambda t: t)
             have = total = 0
-            offset = 0
-            count = client.collection.count()
-            while offset < count:
-                got = client.collection.get(limit=1000, offset=offset, include=["documents"])
-                docs = got.get("documents") or []
-                if not docs:
-                    break
-                for d in docs:
-                    if d is None:
-                        continue
-                    total += 1
-                    have += store.has(prepare(d))
-                offset += len(docs)
-                if offset % 20000 < 1000:
-                    log(f"  {offset}/{count} passages checked ...")
+            for collection in _collections(client):
+                offset = 0
+                count = collection.count()
+                while offset < count:
+                    got = collection.get(limit=1000, offset=offset, include=["documents"])
+                    docs = got.get("documents") or []
+                    if not docs:
+                        break
+                    for d in docs:
+                        if d is None:
+                            continue
+                        total += 1
+                        have += store.has(prepare(d))
+                    offset += len(docs)
+                    if offset % 20000 < 1000:
+                        log(f"  {offset}/{count} passages checked ...")
             out["coverage"] = {"in_store": have, "passages": total}
             log(f"This index: {have} of {total} passages are in the store")
     sync = getattr(client, "index_sync", None)
@@ -340,7 +348,7 @@ def mirror(config_path: str, log: Callable[[str], None] = print) -> dict:
         sync._db.commit()
     log(f"Copying {others} papers into a new index (no PDFs read, no API calls) ...")
     result = sync.pull(log=log)
-    log(f"Done: {client.collection.count()} passages in the new index.")
+    log(f"Done: {sum(c.count() for c in _collections(client))} records in the new index.")
     return result
 
 
