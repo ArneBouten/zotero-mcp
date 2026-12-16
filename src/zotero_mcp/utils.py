@@ -75,6 +75,27 @@ def ensure_private_dir(path) -> None:
         pass
 
 
+def replace_retrying(src, dst, attempts: int = 10, delay: float = 0.05) -> None:
+    """``os.replace`` that waits out a moment when Windows refuses the rename.
+
+    A virus scanner or the search indexer can hold the target open for a
+    moment just after it was written; Windows then refuses the rename with
+    PermissionError (WinError 5 or 32). Seen in a 15 GB migrate-index run on
+    the full-text cache index, twice in two hours. Retries for up to about
+    eight seconds; elsewhere, and after the last try, the error stands.
+    """
+    import time
+
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == attempts - 1:
+                raise
+            time.sleep(delay * 2 ** min(attempt, 5))
+
+
 def write_json_atomic(path, data) -> None:
     """Write ``data`` as JSON to ``path``, owner-only, via a temp file and a rename.
 
@@ -94,7 +115,7 @@ def write_json_atomic(path, data) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.replace(temp_path, path)
+        replace_retrying(temp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp_path)

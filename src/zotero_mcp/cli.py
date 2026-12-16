@@ -602,10 +602,12 @@ def _print_migration_report(report) -> None:
             )
             if report.skipped_items:
                 print(
-                    f"- Items skipped because Zotero could not be asked about them (Zotero unreachable): "
-                    f"{report.skipped_items} ({report.skipped_passages} passages left as they are; "
-                    "start Zotero and run this again)"
+                    f"- Items whose attachment could not be told, their passages left as they are: "
+                    f"{report.skipped_items} ({report.skipped_passages} passages)"
                 )
+                for why, count in sorted(report.skipped_why.items(), key=lambda kv: -kv[1]):
+                    hint = "; start Zotero and run this again" if why == "Zotero could not be asked" else ""
+                    print(f"    {count}: {why}{hint}")
             if report.failed_items:
                 print(
                     f"- Items whose re-key failed, their passages left as they are "

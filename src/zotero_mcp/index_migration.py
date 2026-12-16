@@ -38,7 +38,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -75,9 +75,12 @@ class MigrationReport:
     rekeyed_passages: int = 0
     dropped_items: int = 0
     dropped_passages: int = 0
-    # Left as they are because Zotero could not be asked (unreachable).
+    # Left as they are because which attachment they came from cannot be told
+    # (Zotero could not be asked, or what it says does not settle it); ``skipped_why``
+    # counts the items per reason.
     skipped_items: int = 0
     skipped_passages: int = 0
+    skipped_why: dict[str, int] = field(default_factory=dict)
     # Left as they are because the run may not drop (an update); ``migrate-index`` would.
     held_items: int = 0
     held_passages: int = 0
@@ -103,6 +106,47 @@ def _folder_size(path: Path) -> int:
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
 
 
+def _earlier_copy(persist_dir: Path) -> Path | None:
+    earlier = sorted(persist_dir.parent.glob(f"{persist_dir.name}{BACKUP_PREFIX}*"))
+    return earlier[-1] if earlier else None
+
+
+def _same_disk(a: Path, b: Path) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return True
+
+
+def check_room(persist_dir: Path, copy: bool, size: int | None = None) -> None:
+    """Refuse (MigrationError) when a disk lacks room for what migrate-index writes.
+
+    Measured on a 15 GB index (397,515 passages, Windows): the database grew
+    by 5.9 GB, as every passage is written again before the old one goes, and
+    SQLite's temporary files in the temp folder came and went in swings of up
+    to about 12 GB. So: the copy (when one is made), half the index for the
+    growth on the index's disk, and four fifths of it on the temp folder's.
+    """
+    import tempfile
+
+    size = _folder_size(persist_dir) if size is None else size
+    temp_dir = Path(tempfile.gettempdir())
+    index_need = (size if copy else 0) + size // 2 + min(2**30, size)
+    temp_need = size * 4 // 5
+    needs = [(persist_dir.parent, index_need + temp_need)] if _same_disk(persist_dir.parent, temp_dir) \
+        else [(persist_dir.parent, index_need), (temp_dir, temp_need)]
+    for where, need in needs:
+        free = shutil.disk_usage(where).free
+        if free < need:
+            parts = ("a copy of the index, " if copy else "") + "room for it to grow and SQLite's temporary files"
+            way_out = (f" Free some space, or copy {persist_dir} somewhere yourself and run this again with --no-backup."
+                       if copy else " Free some space and run this again.")
+            raise MigrationError(
+                f"not enough free disk space: about {need / 2**30:.1f} GB is needed on {where} ({parts}) "
+                f"and {free / 2**30:.1f} GB is free.{way_out}"
+            )
+
+
 def backup_index(persist_dir: Path, progress: Callable[[str], None] = print) -> tuple[Path, bool]:
     """Copy the index folder beside itself before migrate-index writes to it: ``(copy, reused)``.
 
@@ -111,26 +155,16 @@ def backup_index(persist_dir: Path, progress: Callable[[str], None] = print) -> 
     apply logs to the hnsw segment writer"), and running it again failed on
     that. The copy is the way back. A copy left by an earlier run that did not
     finish is kept and reused, as it is the index from before any change.
-    Refuses (MigrationError) when the disk has too little room for a copy.
+    Refuses (MigrationError) when the disk has too little room (``check_room``).
     """
-    earlier = sorted(persist_dir.parent.glob(f"{persist_dir.name}{BACKUP_PREFIX}*"))
-    if earlier:
-        progress(f"Keeping the copy from an earlier run: {earlier[-1]}")
-        return earlier[-1], True
+    earlier = _earlier_copy(persist_dir)
+    if earlier is not None:
+        progress(f"Keeping the copy from an earlier run: {earlier}")
+        return earlier, True
     from datetime import datetime
 
     size = _folder_size(persist_dir)
-    free = shutil.disk_usage(persist_dir.parent).free
-    # The copy, and room for the migration itself to grow the database (it
-    # writes every passage again before it removes the old one: about 10% of
-    # the index on a 15 GB one).
-    need = int(size * 1.2) + min(2 * 2**30, size)
-    if free < need:
-        raise MigrationError(
-            f"not enough free disk space to copy the index first: about {need / 2**30:.1f} GB is needed "
-            f"and {free / 2**30:.1f} GB is free on {persist_dir.parent}. Free some space, or copy "
-            f"{persist_dir} somewhere yourself and run this again with --no-backup."
-        )
+    check_room(persist_dir, copy=True, size=size)
     target = persist_dir.with_name(f"{persist_dir.name}{BACKUP_PREFIX}{datetime.now().strftime('%Y%m%d-%H%M%S')}")
     progress(f"Copying the index ({size / 2**30:.1f} GB) to {target} first; that copy is the way back ...")
     partial = target.with_name(target.name + ".partial")
@@ -216,13 +250,21 @@ _FIRST_PASSAGE_FIELDS = (
 
 
 class _Unknown:
-    """Zotero could not be asked which attachment an item's passages came from."""
+    """Which attachment an item's passages came from cannot be told; ``why`` says what stood in the way."""
+
+    def __init__(self, why: str = "Zotero could not be asked") -> None:
+        self.why = why
 
     def __repr__(self) -> str:
         return "UNKNOWN"
 
 
 UNKNOWN = _Unknown()
+_NOT_RECORDED = _Unknown("nothing about the item's file was stored with its passages")
+_FILES_DIFFER = _Unknown("a file Zotero lists for it is not on this computer (or cannot be read)")
+_SEVERAL_FILES = _Unknown("several files and no record of which ones were there when it was embedded")
+_CACHE_GONE = _Unknown("the Zotero text cache 0.17 read is gone or is of a file that is not indexed")
+_CACHE_ONLY = _Unknown("several files, one known only by its Zotero text cache")
 
 
 @dataclass
@@ -308,8 +350,10 @@ class LocalSources:
         source = str(item.first.get("fulltext_source") or "")
         if source.startswith(_WEB_ATTACHMENT_SOURCE):
             return source[len(_WEB_ATTACHMENT_SOURCE):] or None
-        if self.reader is None or not item.first:
+        if self.reader is None:
             return UNKNOWN
+        if not item.first:
+            return _NOT_RECORDED
         try:
             local = (
                 self._looked_up.pop(item.key)
@@ -338,12 +382,12 @@ class LocalSources:
             logger.warning(f"Could not look up {item.key} in Zotero ({e}); its passages are left as they are")
             return UNKNOWN
         if sorted(t.key for t in targets) != selected:
-            return UNKNOWN
+            return _FILES_DIFFER
         if len(targets) > 1 and stored is None:
             # Several files and nothing recorded to say the attachments are
             # the ones the passages were cut from: the update path keeps such
             # an item as it is, so this cannot tell either.
-            return UNKNOWN
+            return _SEVERAL_FILES
         if source == "zotero-cache":
             # 0.17 could not parse the chosen file and read the first
             # attachment's ``.zotero-ft-cache``, in the order the reader lists
@@ -353,7 +397,7 @@ class LocalSources:
             cached = self._cache_attachment(rows)
             chosen = next((t for t in targets if t.key == cached), None)
             if chosen is None:
-                return UNKNOWN
+                return _CACHE_GONE
         elif len(targets) == 1:
             chosen = targets[0]
         elif len(targets) > 1:
@@ -361,7 +405,7 @@ class LocalSources:
             # written: the choice then was the first category's largest file.
             # A file known only by its text cache has no size to compare.
             if any(t.ft_cache for t in targets):
-                return UNKNOWN
+                return _CACHE_ONLY
             chosen = max(targets, key=lambda t: t.size)
         else:
             return None
@@ -561,9 +605,10 @@ def rekey_legacy_passages(
             for item in batch:
                 attachment = sources.attachment_for(item)
                 ids = [doc_id for doc_id, _name in item.passages]
-                if attachment is UNKNOWN:
+                if isinstance(attachment, _Unknown):
                     report.skipped_items += 1
                     report.skipped_passages += len(ids)
+                    report.skipped_why[attachment.why] = report.skipped_why.get(attachment.why, 0) + 1
                 elif attachment is None and not drop:
                     report.held_items += 1
                     report.held_passages += len(ids)
@@ -844,6 +889,8 @@ def migrate_index(
     if backup:
         copy, report.backup_reused = backup_index(persist_dir, progress)
         report.backup_directory = str(copy)
+    if not backup or report.backup_reused:
+        check_room(persist_dir, copy=False)
     try:
         client = create_chroma_client(config_path, persist_directory=str(persist_dir))
         if report.needed:

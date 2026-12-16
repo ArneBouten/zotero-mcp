@@ -378,6 +378,8 @@ def test_a_local_record_without_a_stored_fingerprint_and_two_files_is_left_as_it
 
     dry = migrate_index(config, dry_run=True, sources=sources, **QUIET)
     assert (dry.skipped_items, dry.skipped_passages, dry.dropped_items, dry.rekeyed_items) == (1, 3, 0, 0)
+    # Said for what it is: Zotero answered; every reason used to read as "Zotero unreachable".
+    assert list(dry.skipped_why) == [index_migration._SEVERAL_FILES.why]
 
     report = migrate_index(config, sources=sources, **QUIET)
     assert report.failed_items == 0
@@ -400,6 +402,7 @@ def test_nothing_is_dropped_while_zotero_cannot_be_asked(index, why):
 
     dry = migrate_index(config, dry_run=True, sources=sources, **QUIET)
     assert (dry.skipped_items, dry.skipped_passages, dry.dropped_items, dry.rekeyed_items) == (1, 3, 0, 0)
+    assert dry.skipped_why == {"Zotero could not be asked": 1}
     assert _all_files(directory) == before
 
     report = migrate_index(config, sources=sources, **QUIET)
@@ -972,6 +975,40 @@ def test_migrate_index_refuses_to_start_without_room_for_the_copy(index, monkeyp
     with pytest.raises(index_migration.MigrationError, match="--no-backup"):
         migrate_index(config, sources=_sources(config), backup=True, **QUIET)
     assert _all_files(directory) == before  # nothing written
+
+
+def test_migrate_index_without_a_copy_still_needs_room_to_grow(index, monkeypatch):
+    """--no-backup skips the copy, not the room the database and SQLite's temporary files take."""
+    from collections import namedtuple
+
+    directory, config = index
+    _seed_split(directory)
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(index_migration.shutil, "disk_usage", lambda _p: usage(10, 10, 0))
+    before = _all_files(directory)
+    with pytest.raises(index_migration.MigrationError) as e:
+        migrate_index(config, sources=_sources(config), backup=False, **QUIET)
+    assert "--no-backup" not in str(e.value) and "temporary files" in str(e.value)
+    assert _all_files(directory) == before
+
+
+def test_the_temp_folder_on_another_disk_is_checked_on_its_own(tmp_path, monkeypatch):
+    """SQLite writes its temporary files to the temp folder, which is often on C: when the index is not."""
+    from collections import namedtuple
+
+    index_dir = tmp_path / "chroma_db"
+    index_dir.mkdir()
+    (index_dir / "chroma.sqlite3").write_bytes(b"x" * 1000)
+    usage = namedtuple("usage", "total used free")
+    temp_dir = index_migration.Path(__import__("tempfile").gettempdir())
+    monkeypatch.setattr(index_migration, "_same_disk", lambda a, b: False)
+    # Room enough beside the index (copy + growth + margin = 2500 bytes), none in the temp folder.
+    monkeypatch.setattr(index_migration.shutil, "disk_usage",
+                        lambda p: usage(0, 0, 0 if index_migration.Path(p) == temp_dir else 10**6))
+    with pytest.raises(index_migration.MigrationError, match=__import__("re").escape(str(temp_dir))):
+        index_migration.check_room(index_dir, copy=True)
+    monkeypatch.setattr(index_migration.shutil, "disk_usage", lambda p: usage(0, 0, 10**6))
+    index_migration.check_room(index_dir, copy=True)
 
 
 def test_an_update_leaves_a_whole_0_17_index_to_migrate_index(monkeypatch):
