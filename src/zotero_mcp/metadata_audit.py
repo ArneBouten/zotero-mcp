@@ -701,7 +701,8 @@ def pdf_confirms(text: str, field_name: str, value: str) -> bool:
         return norm_doi(value) in low.replace(" ", "")
     if field_name == "pages":
         p = norm_pages(value).split("-")
-        return len(p) == 2 and bool(re.search(rf"\b{p[0]}\s*[-–—]\s*{p[1]}\b", low))
+        # Escaped: a range that is not plain numbers ("e1001(1)-e1010") is text, not a pattern.
+        return len(p) == 2 and bool(re.search(rf"\b{re.escape(p[0])}\s*[-–—]\s*{re.escape(p[1])}\b", low))
     if field_name == "year":
         # A year alone is everywhere in a reference list; only a copyright
         # line or a "Volume (Year)" style citation line counts.

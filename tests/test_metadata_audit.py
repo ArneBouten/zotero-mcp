@@ -738,3 +738,14 @@ def test_semantic_scholar_alone_refusing_does_not_leave_a_paper_unchecked():
     assert "no registry record found" in a.flags
     a, _ = audit(item(DOI="", itemType="book"), routes={**routes, "api.openalex.org": (429, None)})
     assert a.flags[0].startswith(ma.NOT_CHECKED)
+
+
+def test_pdf_confirms_pages_that_are_not_plain_numbers():
+    """A page range with brackets went into the pattern as regex: "(12-15" stopped the
+    item's audit with re.error, and "e1001(1)-e1010" never matched its own text."""
+    from zotero_mcp.metadata_audit import pdf_confirms
+
+    text = "Article e1001(1)-e1010 in this issue; also pp. (12-15"
+    assert pdf_confirms(text, "pages", "e1001(1)-e1010")
+    assert pdf_confirms(text, "pages", "(12-15") in (True, False)   # no error
+    assert pdf_confirms("pages 123–130.", "pages", "123-30")
