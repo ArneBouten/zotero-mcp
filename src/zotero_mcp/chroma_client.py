@@ -988,11 +988,20 @@ class ChromaClient:
         "nothing stored" from a failure would re-embed everything.
         """
         found: dict[str, dict[str, Any]] = {}
-        for collection, part in self._group_existing(ids):
-            for start in range(0, len(part), 5000):
-                result = collection.get(ids=part[start:start + 5000], include=["metadatas"])
-                for doc_id, meta in zip(result.get("ids", []), result.get("metadatas") or []):
-                    found[doc_id] = meta or {}
+        try:
+            for collection, part in self._group_existing(ids):
+                for start in range(0, len(part), 5000):
+                    result = collection.get(ids=part[start:start + 5000], include=["metadatas"])
+                    for doc_id, meta in zip(result.get("ids", []), result.get("metadatas") or []):
+                        found[doc_id] = meta or {}
+        except Exception as e:
+            # IndexReadError, not ChromaDB's own error: the local scan stops on
+            # it, where any other error sends it to the API fallback, which
+            # would embed into the same index that just failed to read.
+            raise IndexReadError(
+                f"The semantic search index could not be read ({e}). "
+                "Run `zotero-mcp db-check`."
+            ) from e
         return found
 
     def read_records(self, ids: list[str]) -> list[dict[str, Any]]:

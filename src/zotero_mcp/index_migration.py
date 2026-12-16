@@ -458,6 +458,12 @@ def _rekeyed(item: LegacyItem, attachment: str, records: list[dict[str, Any]], o
         # what an earlier run left under this id (and is not stored otherwise).
         meta["page"] = old.get("page")
         meta["section"] = old.get("section")
+        # This build's passage labels (structure.py): the second section of a
+        # combined heading, the heading chain, the chapter, the printed page and
+        # which labelling made them. Dropped here, they were gone until a
+        # relabel of every PDF.
+        for label in ("section_2", "heading", "chapter", "page_label", "structure_v", "structure_from"):
+            meta[label] = old.get(label)
         meta.update(dict.fromkeys((*_LEGACY_METADATA_KEYS, "date_modified")))
         meta["parent_hint"] = item.key
         out.append({"id": f"{attachment}#{number}", "document": record["document"],

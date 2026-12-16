@@ -20,6 +20,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`shared-store setup` and `shared-store status` read the passage collection as well**, so exporting an index's embeddings to the shared store and the store's coverage count include its passages.
 - **The `word` extra needs lxml 5 or later.** Older lxml resolves external entities when it parses XML, and a .docx is XML.
 - **The search status no longer shows the index folder when local paths are hidden** (`ZOTERO_MCP_EXPOSE_LOCAL_PATHS=0`): the vector-index check's error named it.
+- **The startup update and the pre-search sync are automatic updates again.** Upstream's server runs them as `update-db --automatic`, which in 0.18 never re-keys a 0.17 index or embeds extra files; this build called `update_database` directly without saying so, so the first start of 0.18 would have re-keyed the whole index and published every paper to the other computer's log. Only an explicit `update-db` does that now, as upstream intends.
+- **A failed read of the stored index state stops the update** instead of sending the local scan to the API fallback, which then embedded into the index that had just failed (`get_metadatas` raises `IndexReadError`, as the single and bulk metadata lookups do).
+- **`migrate-index` keeps this build's passage labels** (`section_2`, `heading`, `chapter`, `page_label` and which labelling made them), not only `page` and `section`. Before, they were gone until every PDF was labelled again.
+- **A whole-library scan on an unreadable index stops instead of re-embedding.** The bulk metadata lookup answered a read error with what it had read so far, so every unread item looked unindexed.
+- **Web pages read by `add_by_url` and the browser step's PDF downloads go through the address guard**, on every redirect, so a URL on this computer's network (Zotero's port 23119, a router) is no longer fetched and its title stored.
+- **Downloaded PDFs get names Windows accepts**, whatever the DOI holds (`<>:` in SICI DOIs, backslashes) and whatever the author is ("OECD/IEA").
+- **`read_paper` removes its download folder** when it is done, rejected PDFs included.
+- **A shrunken file in the shared index log is read anew** instead of from its old offsets, so a paper whose claim line went missing no longer waits for ever.
+- **`convert_docx` keeps a backup when `output_path` names the input file**, as `in_place` does.
+- **The metadata audit matches a PDF's page range as text**, so `"(12-15"` or `"e1001(1)-e1010"` no longer stops or misses that item.
+
+### Upgrading (both computers in one sitting)
+
+0.18 stores the index in a new shape, and a computer still on arne.78 that shares the index log with one on arne.79 rewrites every changed paper back to the old shape, and the other back again, for ever. So upgrade both together: close Claude Desktop (and any scheduled `update-db`) on both; copy `chroma_db` on each as the way back; install arne.79 on both; on each run `zotero-mcp migrate-index --dry-run`, check how many passages it would drop, then `zotero-mcp migrate-index`; then run `zotero-mcp update-db --fulltext` on one computer and let the other copy it through the index log. `migrate-index` embeds nothing; the explicit update embeds an article vector per item and the few passages migrate-index could not place.
 
 ## [0.17.4+arne.78] - 2026-12-07
 

@@ -107,3 +107,23 @@ def test_a_failing_bulk_read_is_an_error_not_unindexed_items():
     client.collection.get = broken_get
     with pytest.raises(IndexReadError, match="db-check"):
         client.get_documents_metadata(["ABCD1234", "EFGH5678"])
+
+
+def test_a_failing_record_read_stops_the_scan_as_an_index_error():
+    """``get_metadatas`` (the local scan's stored-state read) fails as IndexReadError.
+
+    A raw ChromaDB error there sent the local scan to the API fallback, which
+    then embedded into the index that had just failed to read.
+    """
+    import pytest
+
+    from zotero_mcp.chroma_client import IndexReadError
+
+    client = _client({"ABCD1234": {"item_key": "ABCD1234"}})
+
+    def broken_get(**kwargs):
+        raise RuntimeError("Error executing plan: Internal error: Error finding id")
+
+    client.collection.get = broken_get
+    with pytest.raises(IndexReadError, match="db-check"):
+        client.get_metadatas(["ABCD1234"])

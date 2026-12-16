@@ -926,3 +926,19 @@ def test_the_client_is_released_and_reopened_between_the_split_and_the_rekey(ind
     assert (report.renamed, report.rekeyed_items, report.failed_items) == (True, 1, 0)
     after = events[events.index("renamed"):]
     assert after.index("release") < after.index("open") < after.index("rekey"), events
+
+
+def test_rekeyed_passages_keep_this_builds_labels():
+    """migrate-index keeps the passage labels structure.py wrote, not only page and section."""
+    from zotero_mcp.index_migration import LegacyItem, _rekeyed
+
+    labels = {"section_2": "Discussion", "heading": "Results and Discussion › Effects",
+              "chapter": "3 Study 2", "page_label": "214", "structure_v": 4, "structure_from": "outline"}
+    record = {"id": "ITEMKEY1#3", "document": "text", "embedding": [0.1],
+              "metadata": {"item_key": "ITEMKEY1", "chunk_index": 3, "n_chunks": 9, "page": 5,
+                           "section": "Results", "char_start": 400, "char_end": 900, **labels}}
+    item = LegacyItem(key="ITEMKEY1", passages=[("ITEMKEY1#3", "zotero_library")], first={})
+    (out,) = _rekeyed(item, "ATTKEY01", [record], offset=0)
+    assert out["id"] == "ATTKEY01#3"
+    assert {k: out["metadata"][k] for k in labels} == labels
+    assert out["metadata"]["section"] == "Results" and out["metadata"]["page"] == 5

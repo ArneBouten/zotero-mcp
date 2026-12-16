@@ -75,7 +75,11 @@ def sync_semantic_update() -> bool:
         return False
 
     sys.stderr.write("Auto-updating semantic search database...\n")
-    stats = search.update_database(extract_fulltext=is_local_mode()) or {}
+    # automatic=True, as upstream's startup update (`update-db --automatic`): it
+    # never re-keys a 0.17 index or embeds extra files; only an explicit update-db
+    # does that, after migrate-index. Without it the first start of 0.18 re-keyed
+    # the whole index and published every paper to the other computer.
+    stats = search.update_database(extract_fulltext=is_local_mode(), automatic=True) or {}
     if stats.get("skipped_reason"):
         return False
     sys.stderr.write(

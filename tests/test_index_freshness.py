@@ -188,8 +188,9 @@ class _StubSearch:
     def index_is_current(self):
         return self.current
 
-    def update_database(self, extract_fulltext=False):
+    def update_database(self, extract_fulltext=False, automatic=False):
         self.updates += 1
+        self.automatic = automatic
         time.sleep(self.update_seconds)
         return {}
 
@@ -223,6 +224,7 @@ def test_changed_library_is_waited_for(presearch):
     sync = presearch._maybe_fire_presearch_sync(stub)
     assert sync == {"changed": True, "finished": True}
     assert stub.updates == 1
+    assert stub.automatic is True  # never re-keys or embeds extra files (0.18)
 
 
 def test_wait_is_bounded(presearch):

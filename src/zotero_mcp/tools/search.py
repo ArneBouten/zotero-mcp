@@ -79,7 +79,9 @@ def _maybe_fire_presearch_sync(search) -> dict | None:
 
             def _run():
                 try:
-                    search.update_database(extract_fulltext=_utils.is_local_mode())
+                    # automatic: an automatic update never re-keys or embeds extra
+                    # files (0.18); only an explicit update-db does that.
+                    search.update_database(extract_fulltext=_utils.is_local_mode(), automatic=True)
                 except Exception as e:
                     _search_logger.debug(f"Background pre-search sync failed: {e}")
 

@@ -138,13 +138,17 @@ def test_child_reports_whether_it_updated(home, monkeypatch):
         def index_is_current(self):
             return False
 
-        def update_database(self, extract_fulltext=False):
+        def update_database(self, extract_fulltext=False, automatic=False):
+            self.automatic = automatic
             return self.stats
 
     _write_config(home, _DUE)
-    monkeypatch.setattr(semantic_search, "create_semantic_search",
-                        lambda *a, **k: _Stub({"processed_items": 3}))
+    stub = _Stub({"processed_items": 3})
+    monkeypatch.setattr(semantic_search, "create_semantic_search", lambda *a, **k: stub)
     assert background_update.sync_semantic_update() is True
+    # The startup update is an automatic one (0.18): it must never re-key a 0.17
+    # index or embed extra files, which only an explicit update-db may do.
+    assert stub.automatic is True
     monkeypatch.setattr(semantic_search, "create_semantic_search",
                         lambda *a, **k: _Stub({"skipped_reason": "another_update_in_progress"}))
     assert background_update.sync_semantic_update() is False
