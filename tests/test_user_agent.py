@@ -56,7 +56,11 @@ def _json_response(payload):
 # Each entry: a label, and a callable that performs one outbound request
 # with requests.get patched, returning the captured User-Agent.
 def _page_fetch():
-    with patch("zotero_mcp.tools.write.requests.get",
+    # The page read goes through the SSRF guard, which resolves the host: keep
+    # it off real DNS, as for the publisher PDF below.
+    with patch("zotero_mcp.tools._helpers._url_resolves_to_public_host",
+               return_value=True), \
+         patch("zotero_mcp.tools.write.requests.get",
                return_value=_html_response()) as m:
         write._fetch_embedded_metadata("https://example.com/a", DummyContext())
     return _captured(m)
