@@ -264,12 +264,29 @@ class BrowserSession:
     # -- getting files -------------------------------------------------------
 
     def get_pdf(self, url: str, referer: str | None = None) -> ff.Fetched | None:
-        """Download with the browser's cookies and identity."""
+        """Download with the browser's cookies and identity.
+
+        The same guard as :meth:`fulltext_fetch.Http.fetch`, hop by hop: the
+        links come from whatever page is open, and this request, unlike the
+        page's own, is not held back by the browser from local addresses
+        (the router, Zotero's own port 23119).
+        """
+        current = url
         try:
-            resp = self.ctx.request.get(url, headers={"Referer": referer} if referer else None,
-                                        timeout=90000, max_redirects=10)
-            body = resp.body()
-            return ff.Fetched(resp.status, resp.headers.get("content-type", ""), body, resp.url)
+            for _ in range(10):
+                if ff.is_shadow_library(current):
+                    return ff.Fetched(0, "", b"", current, "a shadow library (never used)")
+                if not ff._public_host(current):
+                    return ff.Fetched(0, "", b"", current, "address not allowed")
+                resp = self.ctx.request.get(current, headers={"Referer": referer} if referer else None,
+                                            timeout=90000, max_redirects=0)
+                location = resp.headers.get("location")
+                if resp.status in (301, 302, 303, 307, 308) and location:
+                    current = urljoin(current, location)
+                    continue
+                body = resp.body()
+                return ff.Fetched(resp.status, resp.headers.get("content-type", ""), body, resp.url)
+            return ff.Fetched(0, "", b"", current, "too many redirects")
         except Exception as e:
             return ff.Fetched(0, "", b"", url, f"browser download failed ({type(e).__name__})")
 
