@@ -353,3 +353,18 @@ def test_a_log_file_in_use_is_left_in_place_and_nothing_is_lost(tmp_path, monkey
     fresh = _computer(tmp_path, "NEW")
     fresh.index_sync.pull()
     assert _state(fresh) == _state(pc)
+
+
+def test_a_log_file_that_shrank_is_read_anew_with_its_new_offsets(tmp_path):
+    """A replaced log file (a version restored by the sync) holds the same publications at
+    other offsets. Kept at the old ones, the paper read as garbage and waited for ever."""
+    pc, laptop = _computer(tmp_path, "PC"), _computer(tmp_path, "LAPTOP")
+    pc.index_sync.claim(["ZZZ"])
+    _add(pc, "AAA")
+    pc.index_sync.publish(["AAA"])
+    laptop.index_sync.refresh(force=True)
+    log = next((tmp_path / "shared" / "index").glob("PC-*.jsonl"))
+    lines = log.read_bytes().splitlines(keepends=True)
+    log.write_bytes(b"".join(line for line in lines if b'"claim"' not in line))
+    assert laptop.index_sync.pull()["copied"] == 1
+    assert _state(laptop) == _state(pc)

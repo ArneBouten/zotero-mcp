@@ -1511,9 +1511,14 @@ class _Ctx:
     debug = info
 
 
+_UNSAFE_NAME_CHARS = re.compile(r"[\\/:*?\"<>|\x00-\x1f]+")
+
+
 def _safe_filename(item: ItemInfo) -> str:
-    who = item.first_author or "Anon"
-    title = re.sub(r"[\\/:*?\"<>|\r\n\t]+", " ", item.title)[:80].strip() or item.key
+    # The author too: a one-field creator such as "OECD/IEA" or "NASA/JPL" is
+    # the first author, and its slash made the name a folder that did not exist.
+    who = _UNSAFE_NAME_CHARS.sub(" ", item.first_author).strip() or "Anon"
+    title = _UNSAFE_NAME_CHARS.sub(" ", item.title)[:80].strip() or item.key
     name = f"{who} {item.year or 'n.d.'} - {title}.pdf"
     return re.sub(r"\s+", " ", name)
 

@@ -489,3 +489,13 @@ def test_zotero_data_to_csl():
     assert csl["author"] == [{"family": "Davis", "given": "M."}]
     assert csl["editor"] == [{"literal": "Editors Collective"}]
     assert csl["issued"] == {"date-parts": [["2018", "03", "04"]]}
+
+
+def test_an_output_path_naming_the_input_keeps_the_backup_too(tmp_path):
+    """Written over the original by naming it as output_path, the original was lost:
+    only in_place kept "<name>.bak.docx"."""
+    src = make_docx(tmp_path / "p.docx", para(run("[@SOEN2009]")))
+    original = src.read_bytes()
+    wc.convert_docx(src, resolver(), output_path=str(tmp_path / "." / "p.docx"))
+    assert (tmp_path / "p.bak.docx").read_bytes() == original
+    assert len(fields(read(src))) == 1

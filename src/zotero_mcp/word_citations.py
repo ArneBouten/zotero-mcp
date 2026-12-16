@@ -716,6 +716,9 @@ def convert_docx(
         dest = src
     else:
         dest = Path(output_path).expanduser() if output_path else default_output_path(src)
+        # An output_path naming the input is writing in place, and keeps the
+        # original as in_place does; without this it was overwritten with no backup.
+        in_place = dest.resolve() == src.resolve()
     lock = None if dry_run else word_lock_file(dest)
     if lock is not None:
         raise WordCitationError(

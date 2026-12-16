@@ -156,6 +156,10 @@ class IndexSync:
                 return 0
             known = dict(self._db.execute("SELECT name, scanned FROM files"))
             gone = [name for name in known if not (self.dir / name).exists()]
+            # A file shorter than what was read of it was replaced (a version the sync
+            # restored): its publications are at other offsets now, and the same time
+            # stamp would not move them, so it is treated as gone and read again.
+            gone += [name for name in known if name not in gone and self._shrank(name, known[name])]
             if gone:
                 # A computer compacted its log: the newest version of each paper now
                 # sits in other files. Forget where things were and read every file anew.
@@ -170,6 +174,12 @@ class IndexSync:
                     logger.warning(f"Index log: could not read {path.name}: {e}")
             self._db.commit()
             return n
+
+    def _shrank(self, name: str, scanned: int) -> bool:
+        try:
+            return (self.dir / name).stat().st_size < scanned
+        except OSError:
+            return False
 
     def _scan(self, path: Path, scanned: int) -> int:
         size = path.stat().st_size

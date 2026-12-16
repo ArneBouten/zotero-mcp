@@ -79,3 +79,27 @@ def test_not_found_says_why_and_a_title_alone_works():
                 settings=ff.Settings(host_delay=0), find=find)
     assert not r.found and "Nothing was added" in r.markdown()
     assert ro.read(http=FakeHttp({}), settings=ff.Settings(host_delay=0)).reason == "give a DOI or a title"
+
+
+def test_the_downloads_are_not_left_in_the_temp_folder(tmp_path):
+    """Every candidate the search downloaded stayed in a zmcp-read-* folder, one per read."""
+    workdirs = []
+
+    def find(item, http, settings, budget, steps, log, workdir):
+        workdirs.append(workdir)
+        _pdf(Path(workdir) / "rejected.pdf", ["another work"])
+        path = _pdf(Path(workdir) / "x.pdf", ["Self-determination theory ... Ryan and Deci"])
+        return path, ff.Candidate("https://repo.org/x.pdf", "Unpaywall", "published"), \
+            ff.Check(True, "matches the item", "published"), []
+
+    def not_found(item, http, settings, budget, steps, log, workdir):
+        workdirs.append(workdir)
+        _pdf(Path(workdir) / "rejected.pdf", ["another work"])
+        return None, None, None, []
+
+    http = FakeHttp({"api.crossref.org/works/": (200, CROSSREF)})
+    r = ro.read(doi="10.1037/0003-066X.55.1.68", save_to=str(tmp_path / "kept"), http=http,
+                settings=ff.Settings(host_delay=0), find=find)
+    assert r.found and Path(r.saved_pdf).exists() and Path(r.text_path).exists()
+    ro.read(doi="10.1037/0003-066X.55.1.68", http=http, settings=ff.Settings(host_delay=0), find=not_found)
+    assert len(workdirs) == 2 and not any(Path(w).exists() for w in workdirs)

@@ -128,7 +128,16 @@ def read(doi: str = "", title: str = "", author: str = "", year: str = "",
     if not item.title:
         return Reading(False, doi or title, "the DOI is unknown to Crossref and DataCite; give the title too")
     chosen = [s for s in (steps or ff.DEFAULT_STEPS) if s in ff.STEPS and s != "browser"] or list(ff.DEFAULT_STEPS)
+    # Every candidate the search downloads lands here, the rejected ones too;
+    # the text and the save_to copy are taken out before it goes.
     workdir = tempfile.mkdtemp(prefix="zmcp-read-")
+    try:
+        return _read_found(item, http, settings, chosen, log, workdir, save_to, find)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _read_found(item, http, settings, chosen, log, workdir, save_to, find) -> Reading:
     path, cand, check, attempts = (find or ff.find_pdf_for)(item, http, settings, ff.Budget(), chosen, log, workdir)
     if not (path and cand and check):
         return Reading(False, item.label, ff._not_found_reason(attempts), attempts=list(attempts))

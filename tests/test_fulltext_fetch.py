@@ -995,3 +995,70 @@ def test_a_later_edition_of_a_book_is_refused():
     reprint = text.replace("© 2021", "© 2009")
     assert ff.check_pdf(item, _probe(reprint, pages=178), ff.Candidate("https://x.org/b.pdf", "web search"),
                         900_000).ok
+
+
+class _FakeApiResponse:
+    def __init__(self, url, status=200, headers=None, body=b"%PDF-1.7 x"):
+        self.url, self.status, self.headers, self._body = url, status, headers or {}, body
+
+    def body(self):
+        return self._body
+
+
+class _FakeRequestContext:
+    """``BrowserContext.request``: answers from a table, records what was asked."""
+
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+
+    def get(self, url, **kw):
+        self.asked.append(url)
+        return self.answers[url]
+
+
+def _browser_with(answers, monkeypatch, public=lambda url: "internal" not in url):
+    from types import SimpleNamespace
+
+    from zotero_mcp import fulltext_browser as fb
+
+    monkeypatch.setattr(ff, "_public_host", public)
+    session = fb.BrowserSession(ff.Settings(), log=lambda m: None)
+    session.ctx = SimpleNamespace(request=_FakeRequestContext(answers))
+    return session
+
+
+def test_the_browser_download_refuses_a_local_address_a_page_links_to(monkeypatch):
+    """A link on an open page must not reach the user's own network through the browser."""
+    session = _browser_with({}, monkeypatch)
+    got = session.get_pdf("http://internal.lan/router/reboot.pdf")
+    assert got.error == "address not allowed" and session.ctx.request.asked == []
+
+
+def test_the_browser_download_checks_every_redirect(monkeypatch):
+    session = _browser_with({
+        "https://pub.org/a.pdf": _FakeApiResponse("https://pub.org/a.pdf", 302,
+                                                  {"location": "http://internal.lan/x.pdf"}),
+    }, monkeypatch)
+    got = session.get_pdf("https://pub.org/a.pdf")
+    assert got.error == "address not allowed"
+    assert session.ctx.request.asked == ["https://pub.org/a.pdf"]
+
+
+def test_the_browser_download_follows_a_public_redirect(monkeypatch):
+    session = _browser_with({
+        "https://pub.org/a.pdf": _FakeApiResponse("https://pub.org/a.pdf", 301, {"location": "/b.pdf"}),
+        "https://pub.org/b.pdf": _FakeApiResponse("https://pub.org/b.pdf"),
+    }, monkeypatch)
+    got = session.get_pdf("https://pub.org/a.pdf")
+    assert got.is_pdf and got.url == "https://pub.org/b.pdf" and not got.error
+
+
+def test_the_attached_file_name_holds_no_path_from_an_institutional_author(tmp_path):
+    """A one-field creator ("OECD/IEA") is the first author, and named a folder that did not exist."""
+    item = ff.ItemInfo(key="K", item_type="report", title="World Energy Outlook",
+                       authors=["OECD/IEA"], year="2020")
+    name = ff._safe_filename(item)
+    assert name == "OECD IEA 2020 - World Energy Outlook.pdf"
+    (tmp_path / name).write_bytes(b"%PDF-")      # opens as one file in the folder
+    odd = ff.ItemInfo(key="K", item_type="dataset", title="x", authors=["..\\..\\Users: Public"], year="")
+    assert not set(ff._safe_filename(odd)) & set('\\/:*?"<>|')
