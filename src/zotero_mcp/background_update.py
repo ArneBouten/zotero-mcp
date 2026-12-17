@@ -156,12 +156,35 @@ def main() -> int:
     from zotero_mcp import _runtime
 
     _runtime.mark_server_process()
+    _compact("adopt")
     try:
         sync_semantic_update()
     except Exception as e:
         sys.stderr.write(f"Warning: semantic search auto-update failed: {e}\n")
         return 1
+    _compact("start")
     return 0
+
+
+def _compact(step: str) -> None:
+    """Put a finished compacted index in place before the update, or start one after it.
+
+    See ``index_compact``. Runs before anything in this process opens the
+    index, so the swap only waits when another process has it open. Never in
+    the way of the update.
+    """
+    try:
+        from zotero_mcp import index_compact
+
+        def log(message: str) -> None:
+            sys.stderr.write(message + "\n")
+
+        if step == "adopt":
+            index_compact.adopt_next(progress=log)
+        else:
+            index_compact.maybe_start(progress=log)
+    except Exception as e:
+        sys.stderr.write(f"Warning: index compaction step '{step}' failed: {e}\n")
 
 
 if __name__ == "__main__":

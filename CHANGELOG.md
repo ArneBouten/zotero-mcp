@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.81] - 2026-12-17
+
+### Added
+
+- **The index compacts itself, beside the one in use.** ChromaDB's vector index never reuses the slot of a vector it deleted or replaced, so an index that changes a lot keeps growing: after the 0.18 migration the passage index held 1,019,192 slots for 416,348 passages (11.8 GB on disk and in memory instead of about 5). After an update that leaves more than 1.5 slots per record, the server now builds a compacted copy in `chroma_db.next`, in the background and at most once a day, when the disk and memory have room for it. It reads the vectors straight from the index files in batches of 500, each under the update lock for a moment (searches keep working), and the text and metadata from SQLite, so it copies nothing beforehand and never loads the old graph. It can be stopped at any time and continues where it stopped; records that changed in the meantime are copied again and deleted ones dropped. The finished copy goes in at the next server start, before anything opens the index, after a last catch-up under the update lock; while another process has the index open, it simply waits for the next start. The previous index is kept as `chroma_db-before-rebuild-<time>` (only the newest). `python -m zotero_mcp.index_compact status|build|adopt` does each step by hand; `ZOTERO_MCP_AUTO_COMPACT=0` turns the automatic start off. `db-rebuild-vectors` stays for damaged indexes.
+
 ## [0.18.0+arne.80] - 2026-12-17
 
 ### Fixed
