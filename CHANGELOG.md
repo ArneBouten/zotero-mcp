@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.83] - 2026-12-17
+
+### Changed
+
+- A compacted or migrated index is checked once more right before it goes in place, after the last catch-up: every collection must hold the records the build says it wrote (`READY.json` now lists them), and its vector index at most a fifth more slots than records. When the check fails, the index in use stays and the new one is left for a look.
+
 ## [0.18.0+arne.82] - 2026-12-17
 
 ### Added

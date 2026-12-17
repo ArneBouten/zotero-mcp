@@ -536,7 +536,7 @@ def build_next(
     )
     started = time.monotonic()
     budget = [0]
-    summary: dict[str, Any] = {"collections": {}, "left_out_items": []}
+    summary: dict[str, Any] = {"collections": {}, "left_out_items": [], "counts": {}}
     for name in names:
         dst = client.get_or_create_collection(
             name, embedding_function=None, configuration={"hnsw": dict(REBUILD_HNSW)}
@@ -547,6 +547,7 @@ def build_next(
             _save_state(state_path, state)
         summary["collections"][name] = result
         summary["left_out_items"] += result["left_out_items"]
+        summary["counts"][name] = result["expected"]
         if dst.count() != result["expected"]:
             raise CompactError(
                 f"{name}: the new index holds {dst.count()} records, expected {result['expected']}"
@@ -562,6 +563,7 @@ def build_next(
         "kind": kind,
         "finished": _dt.datetime.now().isoformat(timespec="seconds"),
         "synced_seq": state.get("synced_seq", {}),
+        "counts": summary["counts"],
         "left_out_items": summary["left_out_items"],
     }
     (target / READY_FILE).write_text(json.dumps(ready, indent=1), encoding="utf-8")
@@ -578,6 +580,32 @@ def _run_child(base: Path, *args: str, timeout: float | None = None) -> int:
         [sys.executable, "-m", "zotero_mcp.index_compact", *args, "--base", str(base)],
         stdin=subprocess.DEVNULL, timeout=timeout, env=env,
     ).returncode
+
+
+def verify_next(target: str | os.PathLike, collection: str = "zotero_library") -> str | None:
+    """Check a finished index just before it goes in place; None when it is sound, else why not.
+
+    Reads SQLite and the vector headers only. Every collection must hold the
+    records ``READY.json`` says the build wrote (after the last catch-up), and
+    its vector index few slots beyond its records: only the catch-up's
+    replaced records leave any.
+    """
+    target = Path(target)
+    ready = _load_state(target / READY_FILE)
+    counts = ready.get("counts")
+    if not counts:
+        return "it does not say how many records it holds (built by an older version)"
+    try:
+        found = {name: len(_source_records(target, name)) for name in counts}
+        frag = fragmentation(target, collection)
+    except Exception as e:  # unreadable SQLite or headers
+        return f"it cannot be read ({e})"
+    for name, expected in counts.items():
+        if found[name] != expected:
+            return f"{name} holds {found[name]} records, the build wrote {expected}"
+    if frag.slots > frag.live * 1.2:
+        return f"its vector index has {frag.slots} slots for {frag.live} records"
+    return None
 
 
 def adopt_next(base: str | os.PathLike | None = None, progress: Progress = print) -> bool:
@@ -613,6 +641,10 @@ def adopt_next(base: str | os.PathLike | None = None, progress: Progress = print
                 _run_child(base, "build", "--quiet") != 0 or not (target / READY_FILE).exists()
             ):
                 progress("The compacted index could not be brought up to date; keeping the current one.")
+                return False
+            problem = verify_next(target)
+            if problem:
+                progress(f"The new index failed its last check: {problem}; keeping the current one.")
                 return False
             stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
             old = base / f"{BACKUP_PREFIX}{stamp}"

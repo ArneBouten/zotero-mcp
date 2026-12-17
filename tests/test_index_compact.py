@@ -139,3 +139,21 @@ def test_maybe_start_respects_the_switch_and_the_interval(base: Path, monkeypatc
     assert index_compact.maybe_start(base, progress=lambda m: None)
     assert not index_compact.maybe_start(base, progress=lambda m: None)  # once a day
     assert len(started) == 1
+
+
+def test_a_finished_index_that_lost_records_is_not_put_in_place(base: Path):
+    assert _compact(base, "build").returncode == 0
+    ready = base / "chroma_db.next" / "READY.json"
+    assert index_compact.verify_next(base / "chroma_db.next") is None
+
+    data = json.loads(ready.read_text())
+    data["counts"]["zotero_library_passages"] += 1  # as if a record went missing after the build
+    data["kind"] = "migration"  # no catch-up run that would rewrite the counts
+    ready.write_text(json.dumps(data))
+    assert "holds" in index_compact.verify_next(base / "chroma_db.next")
+
+    run = _compact(base, "adopt")
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert "failed its last check" in run.stdout
+    assert (base / "chroma_db.next").exists()
+    assert not list(base.glob("chroma_db-before-rebuild-*"))
