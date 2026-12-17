@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.86] - 2026-12-17
+
+### Changed
+
+- A compaction runs at idle CPU priority with low (not very low) memory priority instead of Windows' full background mode. In background mode Windows kept taking the new index's pages away while it was built (21 MB in memory on the laptop), and the build slowed to about 3 records a second. Two cores and the pauses stay.
+
 ## [0.18.0+arne.85] - 2026-12-17
 
 ### Fixed

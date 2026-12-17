@@ -163,11 +163,14 @@ def _setting(name: str, default: float) -> float:
 
 
 def background_mode() -> None:
-    """Run this process the way Windows runs background work: idle CPU, very low disk and memory priority.
+    """Keep this process out of the way: idle CPU priority, low memory priority, :data:`CORES` cores.
 
     A compaction takes an hour or more and nobody waits for it, so it should
-    never slow down what Arne is doing. It also keeps to :data:`CORES` cores,
-    the last ones. On other systems: lowest nice value and the same cores.
+    never slow down what Arne is doing. Not Windows' full background mode:
+    that gives memory the lowest priority, so Windows kept taking the new
+    index's pages away while it was being built (21 MB in memory on the
+    laptop) and the build slowed to 3 records a second. On other systems:
+    lowest nice value and the same cores.
     """
     total = os.cpu_count() or 1
     cores = min(total, max(1, int(_setting("ZOTERO_MCP_COMPACT_CORES", CORES))))
@@ -182,8 +185,15 @@ def background_mode() -> None:
             kernel32.GetCurrentProcess.restype = ctypes.c_void_p
             kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
             kernel32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            kernel32.SetProcessInformation.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32
+            ]
             handle = kernel32.GetCurrentProcess()
-            kernel32.SetPriorityClass(handle, 0x00100000)  # PROCESS_MODE_BACKGROUND_BEGIN
+            kernel32.SetPriorityClass(handle, 0x00000040)  # IDLE_PRIORITY_CLASS
+            # ProcessMemoryPriority (0) = MEMORY_PRIORITY_LOW (2): its pages go
+            # before those of programs in use, but not at the first squeeze.
+            priority = ctypes.c_ulong(2)
+            kernel32.SetProcessInformation(handle, 0, ctypes.byref(priority), ctypes.sizeof(priority))
             if cores < total and total <= 64:
                 kernel32.SetProcessAffinityMask(handle, mask)
         else:
