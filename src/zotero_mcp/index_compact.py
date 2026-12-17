@@ -83,6 +83,12 @@ AUTO_INTERVAL_HOURS = 24
 BATCH = 500
 #: How long one batch waits for an update that holds the lock.
 LOCK_WAIT_SECONDS = 6 * 3600
+#: A build runs in the background: after each batch it pauses this many times as
+#: long as the batch took (1.0: busy half the time). ZOTERO_MCP_COMPACT_PACE overrides.
+PACE = 1.0
+#: Cores a build may use (ChromaDB 1.5 ignores its own num_threads setting, so
+#: the process is pinned to them). ZOTERO_MCP_COMPACT_CORES overrides.
+CORES = 2
 
 _ADD, _UPDATE, _UPSERT, _DELETE = 0, 1, 2, 3
 
@@ -144,6 +150,43 @@ def _build_lock(base: Path):
             _unlock(fd)
     finally:
         fd.close()
+
+
+# --- staying in the background -------------------------------------------------
+
+
+def _setting(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def background_mode() -> None:
+    """Run this process the way Windows runs background work: idle CPU, very low disk and memory priority.
+
+    A compaction takes an hour or more and nobody waits for it, so it should
+    never slow down what Arne is doing. It also keeps to :data:`CORES` cores,
+    the last ones. On other systems: lowest nice value and the same cores.
+    """
+    total = os.cpu_count() or 1
+    cores = min(total, max(1, int(_setting("ZOTERO_MCP_COMPACT_CORES", CORES))))
+    mask = ((1 << cores) - 1) << (total - cores)
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetCurrentProcess()
+            kernel32.SetPriorityClass(handle, 0x00100000)  # PROCESS_MODE_BACKGROUND_BEGIN
+            if cores < total and total <= 64:
+                kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(mask))
+        else:
+            os.nice(19)
+            if cores < total and hasattr(os, "sched_setaffinity"):
+                os.sched_setaffinity(0, {i for i in range(total) if mask >> i & 1})
+    except Exception:
+        pass
 
 
 # --- reading the live index ----------------------------------------------------
@@ -431,7 +474,10 @@ def _copy_collection(
     logged = _logged_vectors(chroma_dir, seg)
     unreadable: set[str] = set()
     done = 0
+    # The catch-up adopt_next runs holds the update lock: no pauses there.
+    pace = 0.0 if os.environ.get(_PARENT_HOLDS) == "1" else max(0.0, _setting("ZOTERO_MCP_COMPACT_PACE", PACE))
     for start in range(0, len(todo), BATCH):
+        batch_started = time.monotonic()
         part = todo[start:start + BATCH]
         vectors: dict[str, bytes] = {}
         rest = []
@@ -475,6 +521,8 @@ def _copy_collection(
             )
         done += len(ids)
         budget[0] += len(ids)
+        if pace:
+            time.sleep(min(60.0, (time.monotonic() - batch_started) * pace))
         if (start // BATCH) % 20 == 0:
             progress(f"  {name}: {done} of {len(todo)} copied")
         if stop_after is not None and budget[0] >= stop_after:
@@ -812,6 +860,8 @@ def _main(argv: list[str]) -> int:
         return 0
     if args.command == "adopt":
         return 0 if adopt_next(base, progress) else 1
+    if os.environ.get(_PARENT_HOLDS) != "1":
+        background_mode()
     with _build_lock(base) as mine:
         if not mine:
             progress("Another compaction is running.")

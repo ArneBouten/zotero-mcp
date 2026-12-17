@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.84] - 2026-12-17
+
+### Changed
+
+- **A compaction stays out of the way.** It runs in Windows' background mode (idle CPU, very low disk and memory priority, so its pages are the first to go when memory is short), on the last two cores only, and pauses after each batch as long as the batch took. On the laptop it ran at full speed on every core next to Claude Desktop. `ZOTERO_MCP_COMPACT_CORES` and `ZOTERO_MCP_COMPACT_PACE` (0 for no pauses) change this; the short catch-up right before a swap, which holds the update lock, runs without pauses.
+
 ## [0.18.0+arne.83] - 2026-12-17
 
 ### Changed
