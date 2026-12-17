@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.82] - 2026-12-17
+
+### Added
+
+- **`zotero-mcp migrate-index --beside` changes the index layout without downtime or bloat.** In place, the 0.18 migration kept searches waiting for two hours, needed room for a full copy first, could only be undone from that copy when stopped, and left 1,019,192 vector slots for 416,348 passages. With `--beside` the same migration (whatever this build ships) runs on a compacted copy of the index while searches keep using the live one: copy, migrate the copy, compact it, then put it in place at the next server start (or right away when no server has the index open). Each step can be stopped and continues when the command is run again; the live index is never changed before the swap, and the previous one is kept. Background updates wait while it runs (at most 12 hours), because they would write the old layout after the copy was taken; the first update after the swap brings the new index up to date with Zotero. Nothing is embedded. Each computer migrates its own index, so the laptop needs no copy from the PC.
+- `ZOTERO_MCP_CHROMA_DIR` points every reader of the index at another folder (used for the copy above).
+
+### Fixed
+
+- The compaction read an index segment that ChromaDB had saved without its id map (a small or new collection) as damaged; its vectors are all still in ChromaDB's log, and are now read from there.
+
 ## [0.18.0+arne.81] - 2026-12-17
 
 ### Added

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,6 +122,11 @@ def resolve_chroma_dir(persist_directory: str | None = None) -> Path:
     for ChromaDB failing to write its HNSW files under a non-ASCII path on
     Windows (#617).
     """
+    # A migration beside the live index (index_migrate_beside) runs the
+    # migration on a copy: its child process points every reader there.
+    override = os.environ.get("ZOTERO_MCP_CHROMA_DIR")
+    if override:
+        return Path(override).expanduser().absolute()
     if persist_directory:
         # Absolute: the index is also read through a file: URI, which a
         # relative path cannot be written as.

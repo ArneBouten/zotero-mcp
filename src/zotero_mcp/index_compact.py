@@ -47,7 +47,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,8 @@ STATE_FILE = "compact-state.json"
 BACKUP_PREFIX = "chroma_db-before-rebuild-"
 BUILD_LOCK = "compact.lock"
 LAST_START = "compact-last-start.json"
+#: Written by index_migrate_beside while it migrates a copy; no automatic build meanwhile.
+MIGRATION_MARKER = "migrate-beside.json"
 
 #: Start a background build when the index holds this many slots per live record.
 FRAGMENTATION_LIMIT = 1.5
@@ -179,7 +181,7 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
 
 
-def _load_segment(chroma_dir: Path, name: str, base: Path) -> _Segment:
+def _load_segment(chroma_dir: Path, name: str, lock: Callable) -> _Segment:
     """Map every live hnswlib label to its element, under the update lock.
 
     hnswlib never moves an element: a vector keeps its place until the index
@@ -187,7 +189,7 @@ def _load_segment(chroma_dir: Path, name: str, base: Path) -> _Segment:
     index grows; records added after it was made come from ChromaDB's log or,
     once saved, from a fresh map (see :func:`_copy_collection`).
     """
-    with _update_lock(base):
+    with lock():
         db = _open_ro(chroma_dir / "chroma.sqlite3")
         try:
             segment_id, segment_dir = _vector_segment_dir(chroma_dir, db, name)
@@ -200,8 +202,8 @@ def _load_segment(chroma_dir: Path, name: str, base: Path) -> _Segment:
         header_path = segment_dir / "header.bin"
         seg.id_to_label, seg.element_of = {}, {}
         seg.stamp = _stamp(segment_dir)
-        if not header_path.exists():
-            return seg  # too small to have been saved: every vector is in the log
+        if not header_path.exists() or not (segment_dir / "index_metadata.pickle").exists():
+            return seg  # never saved whole: every vector is still in the log
         header = header_path.read_bytes()
         (version, off_level0, _max, count, per_element, label_offset, offset_data,
          *_rest) = _HEADER.unpack_from(header)
@@ -331,7 +333,7 @@ def _read_fields(chroma_dir: Path, rows: dict[str, int]) -> dict[str, tuple[str 
     return found
 
 
-def _read_vectors(seg: _Segment, base: Path, ids: list[str]) -> tuple[dict[str, bytes], list[str]]:
+def _read_vectors(seg: _Segment, lock: Callable, ids: list[str]) -> tuple[dict[str, bytes], list[str]]:
     """Vectors of ids from data_level0.bin, read under the update lock.
 
     Returns the vectors read and the ids with none in the file (added after
@@ -352,7 +354,7 @@ def _read_vectors(seg: _Segment, base: Path, ids: list[str]) -> tuple[dict[str, 
     if not wanted:
         return out, missing
     size = 4 * seg.dimension
-    with _update_lock(base):
+    with lock():
         if _stamp(seg.segment_dir) != seg.stamp:
             raise _Moved()
         with open(seg.segment_dir / "data_level0.bin", "rb") as f:
@@ -400,11 +402,11 @@ def _save_state(path: Path, state: dict) -> None:
 
 
 def _copy_collection(
-    chroma_dir: Path, base: Path, dst: Any, name: str, state: dict,
+    chroma_dir: Path, lock: Callable, dst: Any, name: str, state: dict,
     progress: Progress, stop_after: int | None, budget: list[int],
 ) -> dict:
     """Bring one collection of the next index up to date with the live one."""
-    seg = _load_segment(chroma_dir, name, base)
+    seg = _load_segment(chroma_dir, name, lock)
     source_rows = _source_rows(chroma_dir, name)
     source = {doc_id: seq for doc_id, (seq, _rowid) in source_rows.items()}
     top = max(source.values(), default=0)
@@ -443,10 +445,10 @@ def _copy_collection(
             nonlocal seg, logged
             for _attempt in range(5):
                 try:
-                    return _read_vectors(seg, base, ids)
+                    return _read_vectors(seg, lock, ids)
                 except _Moved:
                     progress("  the index was saved during a read; mapping it again")
-                    seg = _load_segment(chroma_dir, name, base)
+                    seg = _load_segment(chroma_dir, name, lock)
                     logged = _logged_vectors(chroma_dir, seg)
             raise CompactError("The index kept changing while it was read")
 
@@ -454,7 +456,7 @@ def _copy_collection(
         vectors.update(got)
         if missing:
             # Saved after the map was made: one fresh map, then give up on them.
-            seg = _load_segment(chroma_dir, name, base)
+            seg = _load_segment(chroma_dir, name, lock)
             logged = _logged_vectors(chroma_dir, seg)
             vectors.update({i: logged[i] for i in missing if logged.get(i) is not None})
             again = [i for i in missing if i not in logged]
@@ -496,19 +498,28 @@ def build_next(
     progress: Progress = print,
     stop_after: int | None = None,
     seed: int | None = None,
+    source: str | os.PathLike | None = None,
+    target: str | os.PathLike | None = None,
+    kind: str = "compact",
 ) -> dict:
-    """Build or bring up to date ``chroma_db.next`` from the live index.
+    """Build or bring up to date a compacted copy of an index: by default ``chroma_db.next`` of the live one.
 
     Safe to stop at any point and to run again; also safe while servers use
     the live index. Returns a summary; ``ready`` is True when the new index is
     complete and checked. Raises :class:`Stopped` after ``stop_after`` records
-    (used by tests).
+    (used by tests). ``source`` and ``target`` name other folders, as
+    ``index_migrate_beside`` does; a source other than the live index is
+    nobody else's, so it is read without the update lock. ``kind`` is written
+    to ``READY.json`` (see :func:`adopt_next`).
     """
     import chromadb
     from chromadb.config import Settings
 
     base = Path(base) if base else Path.home() / ".config" / "zotero-mcp"
-    chroma_dir, target = base / "chroma_db", base / NEXT_DIR
+    live = source is None or Path(source).resolve() == (base / "chroma_db").resolve()
+    chroma_dir = Path(source) if source else base / "chroma_db"
+    target = Path(target) if target else base / NEXT_DIR
+    lock = (lambda: _update_lock(base)) if live else nullcontext
     if not (chroma_dir / "chroma.sqlite3").exists():
         raise CompactError(f"No index at {chroma_dir}")
     target.mkdir(parents=True, exist_ok=True)
@@ -531,7 +542,7 @@ def build_next(
             name, embedding_function=None, configuration={"hnsw": dict(REBUILD_HNSW)}
         )
         try:
-            result = _copy_collection(chroma_dir, base, dst, name, state, progress, stop_after, budget)
+            result = _copy_collection(chroma_dir, lock, dst, name, state, progress, stop_after, budget)
         finally:
             _save_state(state_path, state)
         summary["collections"][name] = result
@@ -548,6 +559,7 @@ def build_next(
     summary["minutes"] = round((time.monotonic() - started) / 60, 1)
     summary["ready"] = True
     ready = {
+        "kind": kind,
         "finished": _dt.datetime.now().isoformat(timespec="seconds"),
         "synced_seq": state.get("synced_seq", {}),
         "left_out_items": summary["left_out_items"],
@@ -593,7 +605,13 @@ def adopt_next(base: str | os.PathLike | None = None, progress: Progress = print
         except CompactError:
             return False
         try:
-            if _run_child(base, "build", "--quiet") != 0 or not (target / READY_FILE).exists():
+            kind = _load_state(target / READY_FILE).get("kind", "compact")
+            # A compacted copy catches up with the live index record by record. A
+            # migrated one has another layout, so it cannot: the update after the
+            # swap brings it up to date with Zotero instead (see index_migrate_beside).
+            if kind != "migration" and (
+                _run_child(base, "build", "--quiet") != 0 or not (target / READY_FILE).exists()
+            ):
                 progress("The compacted index could not be brought up to date; keeping the current one.")
                 return False
             stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -616,7 +634,9 @@ def adopt_next(base: str | os.PathLike | None = None, progress: Progress = print
             lock.__exit__(None, None, None)
     for stale in sorted(base.glob(f"{BACKUP_PREFIX}*"))[:-1]:
         shutil.rmtree(stale, ignore_errors=True)
-    progress(f"Compacted index in place; the previous one is kept as {old.name}.")
+    (base / MIGRATION_MARKER).unlink(missing_ok=True)
+    what = "Migrated" if kind == "migration" else "Compacted"
+    progress(f"{what} index in place; the previous one is kept as {old.name}.")
     return True
 
 
@@ -693,7 +713,7 @@ def maybe_start(base: str | os.PathLike | None = None, progress: Progress = prin
     if os.environ.get("ZOTERO_MCP_AUTO_COMPACT", "1") == "0":
         return False
     base = Path(base) if base else Path.home() / ".config" / "zotero-mcp"
-    if (base / NEXT_DIR / READY_FILE).exists():
+    if (base / NEXT_DIR / READY_FILE).exists() or (base / MIGRATION_MARKER).exists():
         return False
     last = _load_state(base / LAST_START)
     try:

@@ -158,6 +158,14 @@ def main() -> int:
     _runtime.mark_server_process()
     _compact("adopt")
     try:
+        from zotero_mcp.index_migrate_beside import updates_paused
+
+        if updates_paused():
+            sys.stderr.write("Index update skipped: a migration of a copy of the index is running.\n")
+            return 0
+    except Exception:
+        pass
+    try:
         sync_semantic_update()
     except Exception as e:
         sys.stderr.write(f"Warning: semantic search auto-update failed: {e}\n")

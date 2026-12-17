@@ -1571,6 +1571,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                       help="Do not copy the index beside itself first (you have your own copy)")
     migrate_index_parser.add_argument("--config-path",
                                       help="Path to semantic search configuration file")
+    migrate_index_parser.add_argument("--beside", action="store_true",
+                                      help="Migrate a copy while the index stays in use, compact it, "
+                                           "and put it in place at the next start (no downtime, no bloat)")
 
     # Update command
     update_parser = subparsers.add_parser("update", help="Update zotero-mcp to the latest version")
@@ -2249,6 +2252,19 @@ def main():
         # attachment a passage came from.
         setup_zotero_environment()
         config_path = _semantic_config_path(args.config_path)
+        if getattr(args, "beside", False) and not args.dry_run:
+            from zotero_mcp.index_migrate_beside import BesideError, migrate_beside
+
+            try:
+                state = migrate_beside(config_path=str(config_path))
+            except (BesideError, Exception) as e:
+                print(f"Error: {e}", file=sys.stderr)
+                print("The index in use is unchanged; run the same command again to continue.", file=sys.stderr)
+                sys.exit(1)
+            if state.get("adopted"):
+                print("The migrated index is in place.")
+            print("Next: zotero-mcp update-db --fulltext (after the swap) brings it up to date with Zotero.")
+            return
         with _acquire_update_lock(_update_lock_path()) as acquired:
             if not acquired:
                 print("Error: a database update is running; try again when it has finished.", file=sys.stderr)
