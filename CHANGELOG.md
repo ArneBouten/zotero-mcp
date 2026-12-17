@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.85] - 2026-12-17
+
+### Fixed
+
+- arne.84's background mode did nothing on Windows: ctypes passed the process handle as a 32-bit int, so setting the priority and the two cores failed without an error (seen on the laptop: all 8 cores). The calls now declare pointer-sized handles, and a test checks the cores.
+
 ## [0.18.0+arne.84] - 2026-12-17
 
 ### Changed

@@ -157,3 +157,19 @@ def test_a_finished_index_that_lost_records_is_not_put_in_place(base: Path):
     assert "failed its last check" in run.stdout
     assert (base / "chroma_db.next").exists()
     assert not list(base.glob("chroma_db-before-rebuild-*"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows affinity")
+def test_background_mode_keeps_to_two_cores():
+    code = (
+        "import ctypes, os; from zotero_mcp import index_compact as ic; ic.background_mode();"
+        "k = ctypes.WinDLL('kernel32'); k.GetCurrentProcess.restype = ctypes.c_void_p;"
+        "P = ctypes.POINTER(ctypes.c_size_t);"
+        "k.GetProcessAffinityMask.argtypes = [ctypes.c_void_p, P, P];"
+        "p, s = ctypes.c_size_t(), ctypes.c_size_t();"
+        "k.GetProcessAffinityMask(k.GetCurrentProcess(), ctypes.byref(p), ctypes.byref(s));"
+        "print(bin(p.value).count('1'), os.cpu_count())"
+    )
+    used, total = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                 check=True).stdout.split()
+    assert int(used) == min(2, int(total))

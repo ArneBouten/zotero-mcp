@@ -176,11 +176,16 @@ def background_mode() -> None:
         if sys.platform == "win32":
             import ctypes
 
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            # Handles are pointer-sized: without these types ctypes passes a
+            # 32-bit int and both calls fail without a word.
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
             handle = kernel32.GetCurrentProcess()
             kernel32.SetPriorityClass(handle, 0x00100000)  # PROCESS_MODE_BACKGROUND_BEGIN
             if cores < total and total <= 64:
-                kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(mask))
+                kernel32.SetProcessAffinityMask(handle, mask)
         else:
             os.nice(19)
             if cores < total and hasattr(os, "sched_setaffinity"):
