@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.80] - 2026-12-17
+
+### Fixed
+
+- `get_existing_ids` raises `IndexReadError` when it cannot read the index, as `get_metadatas` does. It answered a read error with an empty set, so the check after a delete passed when the read failed and items read as not indexed. Also sent upstream as #973.
+
 ## [0.18.0+arne.79] - 2026-12-16
 
 ### Changed
