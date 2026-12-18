@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0+arne.87] - 2026-12-18
+
+### Added
+
+- **A spending limit for embedding documents.** Every document request to a paid embedding API is charged before it is sent, from the same token estimate the rate limiter uses, and refused when it would take the run past $3 or the day on this computer past $6. That is well above a large real catch-up (the desktop's after the 0.18 migration: 8,126 texts, about $1.80) and far below embedding the library again (about $30), which only happens when something is wrong, such as a shared store that stopped answering. The update then stops as it does when the API cannot be reached: what was written stays, the sync position does not move, and the message says how to allow more (`ZOTERO_MCP_EMBED_BUDGET_RUN`, `ZOTERO_MCP_EMBED_BUDGET_DAY`, 0 for no limit). Queries are not charged. The day's total per computer is in `~/.config/zotero-mcp/embedding-spend.json`; a model not in the price list is charged as the dearest one.
+
 ## [0.18.0+arne.86] - 2026-12-17
 
 ### Changed

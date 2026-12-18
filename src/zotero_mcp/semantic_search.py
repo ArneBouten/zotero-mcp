@@ -51,6 +51,7 @@ from .config_light import (  # noqa: F401
     reranker_enabled,
     should_update,
 )
+from .embedding_budget import EmbeddingBudgetExceeded
 from .embeddings.base import EmbeddingAPIUnreachable
 from .embeddings.registry import batch_capable_providers
 from .extract import (
@@ -6260,6 +6261,9 @@ class ZoteroSemanticSearch:
         """
         logger.info("Starting database update...")
         start_time = datetime.now()
+        from .embedding_budget import reset_run
+
+        reset_run()  # the run's spending limit counts from here (embedding_budget)
 
         stats = {
             "total_items": 0,
@@ -7993,6 +7997,8 @@ class ZoteroSemanticSearch:
                 except Exception as e:
                     logger.debug(f"Fulltext cache eviction failed: {e}")
             except Exception as e:
+                if isinstance(e, EmbeddingBudgetExceeded):
+                    raise  # stops the run (see update_database), nothing more is paid for
                 # Batch failed — collect failures for end-of-run retry.
                 # ChromaDB's ONNX tokenizer can fail intermittently in bursts;
                 # retrying immediately usually fails too. Collecting failures

@@ -483,6 +483,12 @@ class RemoteEmbeddingFunction(BaseEmbeddingFunction):
         estimated_tokens = int(
             sum(len(str(text)) for text in texts) / self.chars_per_token
         )
+        if not is_query and not probe:
+            # Raises before anything is sent when the run or the day would
+            # pass its spending limit (embedding_budget).
+            from ..embedding_budget import charge
+
+            charge(getattr(self, "model_name", None), estimated_tokens)
         attempt = 0
         limiter_wait_ms = 0.0
 
